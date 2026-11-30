@@ -1086,11 +1086,17 @@ _SHOW_COLUMNS_TEMPORARY_SOURCE = f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUM
 
 
 def _show_columns_sql(sources: list[str]) -> str:
-    """SHOW COLUMNS over INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is."""
-    union = " UNION ALL ".join(f"SELECT * FROM {source}" for source in sources)
+    """SHOW COLUMNS over INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is.
+
+    A permanent table and the temporary table shadowing it have the same name, so each source's columns are
+    kept together, in the sources' order.
+    """
+    union = " UNION ALL ".join(
+        f"SELECT *, {rank} AS _fs_source_rank FROM {source}" for rank, source in enumerate(sources)
+    )
     return (
         f"SELECT {show.show_columns_projection_sql()} FROM ({union}) AS columns "
-        "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
+        "ORDER BY table_catalog, table_schema, table_name, _fs_source_rank, ordinal_position"
     )
 
 

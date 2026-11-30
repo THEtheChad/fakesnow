@@ -605,6 +605,16 @@ def test_show_columns_for_temporary_table(cur: snowflake.connector.cursor.Snowfl
     ]
 
 
+def test_show_columns_in_schema_keeps_each_same_named_table_together(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE same_t (p1 INT, p2 INT)")
+    cur.execute("CREATE TEMP TABLE same_t (t1 INT, t2 INT)")
+
+    cur.execute("SHOW COLUMNS IN SCHEMA schema1")
+    assert [r[2] for r in cur.fetchall()] == ["P1", "P2", "T1", "T2"]
+
+
 @pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
 def test_show_columns_in_table_shows_the_shadowing_temporary_table(
     cur: snowflake.connector.cursor.SnowflakeCursor, table: str
