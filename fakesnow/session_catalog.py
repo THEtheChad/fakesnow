@@ -18,7 +18,6 @@ from fakesnow.catalog_store import (
     TEMP_INFO_LOAD_HISTORY_VIEW,
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
-    TEMP_SHOW_COLUMNS_VIEW,
     TEMP_TABLE_PREFIX,
     ColumnMetadata,
     LoadHistoryRecord,
@@ -29,6 +28,7 @@ from fakesnow.catalog_store import (
     TableMetadataStore,
     TempTable,
 )
+from fakesnow.transforms import show
 from fakesnow.transforms.transforms import SNOWFLAKE_TYPE, SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
@@ -830,12 +830,8 @@ class SessionCatalog:
         perm_ref.set("alias", None)
         catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
         if name == "_FS_SHOW_COLUMNS":
-            # SHOW COLUMNS reads every database's columns from _fs_global and filters them itself.
-            union_sql = (
-                f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
-                f"UNION ALL "
-                f"SELECT * FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_SHOW_COLUMNS_VIEW}"
-            )
+            # SHOW COLUMNS reads every database's columns and filters them itself.
+            union_sql = _show_columns_sql([_SHOW_COLUMNS_PERMANENT_SOURCE, _SHOW_COLUMNS_TEMPORARY_SOURCE])
         elif name == "_FS_LOAD_HISTORY":
             union_sql = (
                 f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
@@ -1056,6 +1052,19 @@ def _declared_type(data_type: exp.DataType) -> str | None:
     if data_type.this == exp.DataType.Type.TIMESTAMPTZ:
         return "TIMESTAMP_TZ"
     return data_type.meta.get(SNOWFLAKE_TYPE)
+
+
+_SHOW_COLUMNS_PERMANENT_SOURCE = "_fs_global._fs_information_schema._fs_columns"
+_SHOW_COLUMNS_TEMPORARY_SOURCE = f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}"
+
+
+def _show_columns_sql(sources: list[str]) -> str:
+    """SHOW COLUMNS over INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is."""
+    union = " UNION ALL ".join(f"SELECT * FROM {source}" for source in sources)
+    return (
+        f"SELECT {show.show_columns_projection_sql()} FROM ({union}) AS columns "
+        "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
+    )
 
 
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:

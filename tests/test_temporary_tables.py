@@ -594,12 +594,32 @@ def test_temporary_table_column_metadata_lifecycle(
 
 @pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
 def test_show_columns_for_temporary_table(cur: snowflake.connector.cursor.SnowflakeCursor, table: str) -> None:
-    cur.execute("CREATE TEMP TABLE show_t (xarray ARRAY, code VARCHAR(3))")
+    cur.execute("CREATE TEMP TABLE show_t (id INT, xarray ARRAY, code VARCHAR(3), flag BOOLEAN)")
 
     cur.execute(f"SHOW COLUMNS IN TABLE {table}")
     assert [(r[0], r[1], r[2], json.loads(r[3])["type"], r[9]) for r in cur.fetchall()] == [
+        ("SHOW_T", "SCHEMA1", "ID", "FIXED", "DB1"),
         ("SHOW_T", "SCHEMA1", "XARRAY", "ARRAY", "DB1"),
         ("SHOW_T", "SCHEMA1", "CODE", "TEXT", "DB1"),
+        ("SHOW_T", "SCHEMA1", "FLAG", "BOOLEAN", "DB1"),
+    ]
+
+
+def test_show_columns_in_schema_orders_temporary_and_permanent_tables(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE a_t (id INT, x ARRAY)")
+    cur.execute("CREATE TABLE b_t (id INT, y VARCHAR(3))")
+    cur.execute("CREATE TEMP TABLE c_t (id INT, z OBJECT)")
+
+    cur.execute("SHOW COLUMNS IN SCHEMA schema1")
+    assert [(r[0], r[2]) for r in cur.fetchall()] == [
+        ("A_T", "ID"),
+        ("A_T", "X"),
+        ("B_T", "ID"),
+        ("B_T", "Y"),
+        ("C_T", "ID"),
+        ("C_T", "Z"),
     ]
 
 

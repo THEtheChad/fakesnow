@@ -11,7 +11,6 @@ from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
 from fakesnow import info_schema
-from fakesnow.transforms import show
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -22,7 +21,6 @@ TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
 TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
-TEMP_SHOW_COLUMNS_VIEW = "_fs_temp_show_columns"
 # Snowflake's maximum VARCHAR byte size is 128 MiB; UTF-8 characters use up to 4 bytes.
 MAX_VARCHAR_OCTET_LENGTH = 134217728
 
@@ -130,11 +128,6 @@ LEFT JOIN duckdb_columns() ddb_columns
  AND ddb_columns.schema_name = '{TEMP_SCHEMA}'
  AND ddb_columns.table_name = r.physical_name
  AND ddb_columns.column_name = columns.column_name;
-
-CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_SHOW_COLUMNS_VIEW} AS
-SELECT
-{show.show_columns_projection_sql()}
-FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW};
 
 CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_LOAD_HISTORY_VIEW} AS
 SELECT
