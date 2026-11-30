@@ -605,6 +605,23 @@ def test_show_columns_for_temporary_table(cur: snowflake.connector.cursor.Snowfl
     ]
 
 
+@pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
+def test_show_columns_in_table_shows_the_shadowing_temporary_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, table: str
+) -> None:
+    # A temporary table takes precedence over a permanent table of the same name, see
+    # https://docs.snowflake.com/en/user-guide/tables-temp-transient
+    cur.execute("CREATE TABLE show_t (p INT)")
+    cur.execute("CREATE TEMP TABLE show_t (t ARRAY)")
+
+    cur.execute(f"SHOW COLUMNS IN TABLE {table}")
+    assert [r[2] for r in cur.fetchall()] == ["T"]
+
+    cur.execute("DROP TABLE show_t")
+    cur.execute(f"SHOW COLUMNS IN TABLE {table}")
+    assert [r[2] for r in cur.fetchall()] == ["P"]
+
+
 def test_show_columns_in_schema_orders_temporary_and_permanent_tables(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:

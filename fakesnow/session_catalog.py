@@ -259,6 +259,10 @@ class SessionCatalog:
             "VIEW",
         ):
             resolved_target = self._prepare_describe(expression, current_database, current_schema, live, skip_ids)
+        elif isinstance(expression, exp.Select) and isinstance(
+            shown := expression.args.get("show_columns_table"), exp.Table
+        ):
+            self._prepare_show_columns_table(expression, shown, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Copy):
             resolved_target = self._prepare_copy(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Insert):
@@ -711,6 +715,29 @@ class SessionCatalog:
         if resolved is not None:
             _rewrite_table_ref(table, resolved)
         return resolved
+
+    def _prepare_show_columns_table(
+        self,
+        expression: exp.Select,
+        shown: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+        skip_ids: set[int],
+    ) -> None:
+        """SHOW COLUMNS IN TABLE lists the one table its name resolves to, temporary before permanent."""
+        source = next((t for t in expression.find_all(exp.Table) if _ident_name(t.this) == "_FS_SHOW_COLUMNS"), None)
+        if source is None:
+            return
+        skip_ids.add(id(source))
+        resolved = self._resolve_table(shown, current_database, current_schema, live, allow_public_fallback=False)
+        if not isinstance(resolved, TempTable):
+            return
+        query = sqlglot.parse_one(_show_columns_sql([_SHOW_COLUMNS_TEMPORARY_SOURCE]), read="duckdb")
+        skip_ids.update(id(table) for table in query.find_all(exp.Table))
+        source.replace(
+            exp.Subquery(this=query, alias=exp.TableAlias(this=exp.Identifier(this="_FS_SHOW_COLUMNS", quoted=False)))
+        )
 
     def _prepare_copy(
         self,

@@ -110,7 +110,11 @@ def show_columns(expression: Expr, current_database: str | None, current_schema:
     WHERE {where_clause}
     """
 
-    return sqlglot.parse_one(query, read="duckdb")
+    show = sqlglot.parse_one(query, read="duckdb")
+    if table and scope_kind in ("TABLE", "VIEW"):
+        # the session catalog resolves the named table, which a temporary table shadows
+        show.args["show_columns_table"] = expression.find(exp.Table)
+    return show
 
 
 SQL_CREATE_VIEW_SHOW_DATABASES = """
