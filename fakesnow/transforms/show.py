@@ -22,10 +22,9 @@ def fs_global_creation_sql() -> str:
 
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-columns
-SQL_CREATE_VIEW_SHOW_COLUMNS = """
-create view if not exists _fs_global._fs_information_schema._fs_show_columns as
-SELECT
-    table_name as "table_name",
+def show_columns_projection_sql() -> str:
+    """Shared SHOW COLUMNS SELECT projection over an INFORMATION_SCHEMA.COLUMNS view, for permanent and temp views."""
+    return """    table_name as "table_name",
     table_schema as "schema_name",
     column_name as "column_name",
     CASE
@@ -48,7 +47,13 @@ SELECT
     COALESCE(comment, '') as "comment",
     table_catalog as "database_name",
     '' as "autoincrement",
-    NULL as "schema_evolution_record"
+    NULL as "schema_evolution_record\""""
+
+
+SQL_CREATE_VIEW_SHOW_COLUMNS = f"""
+create view if not exists _fs_global._fs_information_schema._fs_show_columns as
+SELECT
+{show_columns_projection_sql()}
 FROM _fs_global._fs_information_schema._fs_columns
 ORDER BY table_catalog, table_schema, table_name, ordinal_position
 """

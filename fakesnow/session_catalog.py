@@ -18,6 +18,7 @@ from fakesnow.catalog_store import (
     TEMP_INFO_LOAD_HISTORY_VIEW,
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
+    TEMP_SHOW_COLUMNS_VIEW,
     TEMP_TABLE_PREFIX,
     ColumnMetadata,
     LoadHistoryRecord,
@@ -819,7 +820,7 @@ class SessionCatalog:
 
     def _overlay_info_schema_table(self, table: exp.Table, current_database: str | None) -> None:
         name = _ident_name(table.this)
-        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY"}
+        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY", "_FS_SHOW_COLUMNS"}
         catalog = _ident_name(table.args.get("catalog")) or current_database
         if not catalog:
             return
@@ -828,7 +829,14 @@ class SessionCatalog:
         perm_ref = table.copy()
         perm_ref.set("alias", None)
         catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
-        if name == "_FS_LOAD_HISTORY":
+        if name == "_FS_SHOW_COLUMNS":
+            # SHOW COLUMNS reads every database's columns from _fs_global and filters them itself.
+            union_sql = (
+                f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
+                f"UNION ALL "
+                f"SELECT * FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_SHOW_COLUMNS_VIEW}"
+            )
+        elif name == "_FS_LOAD_HISTORY":
             union_sql = (
                 f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
                 f"UNION ALL "
@@ -1055,6 +1063,7 @@ def _is_info_schema_overlay_target(table: exp.Table) -> bool:
         "_FS_TABLES",
         "_FS_COLUMNS",
         "_FS_LOAD_HISTORY",
+        "_FS_SHOW_COLUMNS",
     }
 
 

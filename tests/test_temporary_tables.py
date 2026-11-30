@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -589,6 +590,32 @@ def test_temporary_table_column_metadata_lifecycle(
         "WHERE table_name = 'LIFE_T' ORDER BY ordinal_position"
     )
     assert cur.fetchall() == expected
+
+
+@pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
+def test_show_columns_for_temporary_table(cur: snowflake.connector.cursor.SnowflakeCursor, table: str) -> None:
+    cur.execute("CREATE TEMP TABLE show_t (xarray ARRAY, code VARCHAR(3))")
+
+    cur.execute(f"SHOW COLUMNS IN TABLE {table}")
+    assert [(r[0], r[1], r[2], json.loads(r[3])["type"], r[9]) for r in cur.fetchall()] == [
+        ("SHOW_T", "SCHEMA1", "XARRAY", "ARRAY", "DB1"),
+        ("SHOW_T", "SCHEMA1", "CODE", "TEXT", "DB1"),
+    ]
+
+
+def test_show_columns_for_temporary_table_isolated_between_sessions(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("CREATE TEMP TABLE sess_t (v ARRAY)")
+        cur2.execute("CREATE TEMP TABLE sess_t (v OBJECT)")
+
+        for cur, data_type in [(cur1, "ARRAY"), (cur2, "OBJECT")]:
+            cur.execute("SHOW COLUMNS IN TABLE sess_t")
+            assert [json.loads(r[3])["type"] for r in cur.fetchall()] == [data_type]
 
 
 def test_internal_temp_catalog_tables_hidden_from_show(dcur: snowflake.connector.cursor.DictCursor) -> None:
