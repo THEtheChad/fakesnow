@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, TokenType, exp
 
@@ -75,7 +76,16 @@ def show_columns(expression: Expr, current_database: str | None, current_schema:
         schema = None
         table = None
     elif scope_kind == "SCHEMA" and table:
-        catalog = table.db or current_database
+        if not table.db:
+            # unlike SHOW TABLES, SHOW COLUMNS doesn't look for the schema in the current database
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=(
+                    f"SQL compilation error:\nMust specify the full search path starting from database for {table.name}"
+                ),
+                errno=1059,
+                sqlstate="22023",
+            )
+        catalog = table.db
         schema = table.name
         table = None
     elif scope_kind in ("TABLE", "VIEW") and table:

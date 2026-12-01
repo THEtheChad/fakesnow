@@ -641,7 +641,7 @@ def test_show_columns_in_schema_orders_temporary_and_permanent_tables(
     cur.execute("CREATE TABLE b_t (id INT, y VARCHAR(3))")
     cur.execute("CREATE TEMP TABLE c_t (id INT, z OBJECT)")
 
-    cur.execute("SHOW COLUMNS IN SCHEMA schema1")
+    cur.execute("SHOW COLUMNS IN SCHEMA db1.schema1")
     assert [(r[0], r[2]) for r in cur.fetchall()] == [
         ("A_T", "ID"),
         ("A_T", "X"),

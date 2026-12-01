@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 import pytz
 import snowflake.connector.cursor
+import snowflake.connector.errors
 
 from tests.utils import indent
 
@@ -103,6 +104,16 @@ def test_show_columns(dcur: snowflake.connector.cursor.SnowflakeCursor):
         "autoincrement",
         "schema_evolution_record",
     ]
+
+
+def test_show_columns_in_unqualified_schema(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("show columns in schema schema1")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1059, "22023")
+    assert (
+        excinfo.value.raw_msg
+        == "SQL compilation error:\nMust specify the full search path starting from database for SCHEMA1"
+    )
 
 
 def test_show_columns_timestamp_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
