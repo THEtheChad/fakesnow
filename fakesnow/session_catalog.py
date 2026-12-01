@@ -733,7 +733,7 @@ class SessionCatalog:
         resolved = self._resolve_table(shown, current_database, current_schema, live, allow_public_fallback=False)
         if not isinstance(resolved, TempTable):
             return
-        query = sqlglot.parse_one(_show_columns_sql([_SHOW_COLUMNS_TEMPORARY_SOURCE]), read="duckdb")
+        query = sqlglot.parse_one(_show_columns_sql(permanent=False), read="duckdb")
         skip_ids.update(id(table) for table in query.find_all(exp.Table))
         source.replace(
             exp.Subquery(this=query, alias=exp.TableAlias(this=exp.Identifier(this="_FS_SHOW_COLUMNS", quoted=False)))
@@ -858,7 +858,7 @@ class SessionCatalog:
         catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
         if name == "_FS_SHOW_COLUMNS":
             # SHOW COLUMNS reads every database's columns and filters them itself.
-            union_sql = _show_columns_sql([_SHOW_COLUMNS_PERMANENT_SOURCE, _SHOW_COLUMNS_TEMPORARY_SOURCE])
+            union_sql = _show_columns_sql(permanent=True)
         elif name == "_FS_LOAD_HISTORY":
             union_sql = (
                 f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
@@ -1085,18 +1085,22 @@ _SHOW_COLUMNS_PERMANENT_SOURCE = "_fs_global._fs_information_schema._fs_columns"
 _SHOW_COLUMNS_TEMPORARY_SOURCE = f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}"
 
 
-def _show_columns_sql(sources: list[str]) -> str:
-    """SHOW COLUMNS over INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is.
+def _show_columns_sql(*, permanent: bool) -> str:
+    """SHOW COLUMNS over the INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is.
 
-    A permanent table and the temporary table shadowing it have the same name, so each source's columns are
-    kept together, in the sources' order.
+    It lists the session's temporary tables and, if permanent, the permanent tables none of them shadows: unlike
+    INFORMATION_SCHEMA.COLUMNS, SHOW COLUMNS never lists a permanent table a temporary one shadows.
     """
-    union = " UNION ALL ".join(
-        f"SELECT *, {rank} AS _fs_source_rank FROM {source}" for rank, source in enumerate(sources)
-    )
+    sources = f"SELECT * FROM {_SHOW_COLUMNS_TEMPORARY_SOURCE}"
+    if permanent:
+        sources += (
+            f" UNION ALL SELECT * FROM {_SHOW_COLUMNS_PERMANENT_SOURCE} AS p WHERE NOT EXISTS ("
+            f"SELECT 1 FROM {_SHOW_COLUMNS_TEMPORARY_SOURCE} AS t WHERE t.table_catalog = p.table_catalog "
+            "AND t.table_schema = p.table_schema AND t.table_name = p.table_name)"
+        )
     return (
-        f"SELECT {show.show_columns_projection_sql()} FROM ({union}) AS columns "
-        "ORDER BY table_catalog, table_schema, table_name, _fs_source_rank, ordinal_position"
+        f"SELECT {show.show_columns_projection_sql()} FROM ({sources}) AS columns "
+        "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
     )
 
 

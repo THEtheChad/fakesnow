@@ -605,14 +605,16 @@ def test_show_columns_for_temporary_table(cur: snowflake.connector.cursor.Snowfl
     ]
 
 
-def test_show_columns_in_schema_keeps_each_same_named_table_together(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
+@pytest.mark.parametrize("scope", ["", " IN SCHEMA db1.schema1", " IN DATABASE db1", " IN ACCOUNT"])
+def test_show_columns_hides_the_permanent_table_a_temporary_table_shadows(
+    cur: snowflake.connector.cursor.SnowflakeCursor, scope: str
 ) -> None:
+    # unlike information_schema.columns, which lists both
     cur.execute("CREATE TABLE same_t (p1 INT, p2 INT)")
     cur.execute("CREATE TEMP TABLE same_t (t1 INT, t2 INT)")
 
-    cur.execute("SHOW COLUMNS IN SCHEMA schema1")
-    assert [r[2] for r in cur.fetchall()] == ["P1", "P2", "T1", "T2"]
+    cur.execute(f"SHOW COLUMNS{scope}")
+    assert [r[2] for r in cur.fetchall() if (r[9], r[1], r[0]) == ("DB1", "SCHEMA1", "SAME_T")] == ["T1", "T2"]
 
 
 @pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
