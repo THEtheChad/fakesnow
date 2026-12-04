@@ -175,7 +175,7 @@ never undone: what it held went with it, and the runner never tries to put its r
 |---|---|---|
 | schemas in the run's database (not other runs') | `SHOW TERSE SCHEMAS` | yes |
 | databases named after the run | `SHOW TERSE DATABASES LIKE` | yes, but fakesnow can't drop a database, so one left behind stays (reported as `undoing it failed`, or `kept` with `--keep-leaks`) |
-| the main session's temporary tables, by name and identity (one replaced under the same name is a change) | in the run's database, `SHOW TABLES` (`TERSE` lists a temporary table's kind as `TABLE`), identified by its `created_on` | yes, also those whose schema was dropped (see below), identified by DuckDB's table OID (kept by `INSERT` and `ALTER`, new on replacement) |
+| the main session's temporary tables, by name and identity (one replaced under the same name is a change) | in the run's database, `SHOW TABLES` (`TERSE` lists a temporary table's kind as `TABLE`), identified by its `created_on` | yes, from fakesnow's session catalog, identified by the OID of the DuckDB table that holds it (kept by `INSERT` and `ALTER`, new on replacement) |
 | session parameters, by value, type and whether set in the session (an inherited value set in the session, or one set in the session unset, is a leak even when the value stays the same) | `SHOW PARAMETERS IN SESSION`; one that was inherited (`level` not `SESSION`) is undone with `ALTER SESSION UNSET`, one set in the session with `ALTER SESSION SET` | no: fakesnow lists fixed values, and can't change any parameter but autocommit, which the runner resets |
 | session variables (`SET`), by value (NULL included) and type | `SHOW VARIABLES`, undone with `UNSET`, or `SET` to a literal of the same type (`CAST(NULL AS VARCHAR)` for NULL: `SHOW VARIABLES` lists every NULL as text, whatever its type) | unchecked: fakesnow's `SHOW VARIABLES` lists none, even when some are set; the reports say so |
 | role and warehouse (as the connector reports them, no round trip) | yes | no: fakesnow has neither |
@@ -206,14 +206,12 @@ is still there, Snowflake's snapshot lists objects after every case, to see if o
 fakesnow's snapshot is in-process (or local) and lists everything after every case. With `--keep-leaks`, Snowflake's
 does too: a later case could undo a leak left in place without the snapshot noticing.
 
-DuckDB keeps all temporary tables in one catalog, so fakesnow's outlive the schema they belong to (case
-`ddl.drop-schema-drops-temporary-table`). When a case's schema is dropped, the runner drops the fakesnow
-temporary tables created in it, as Snowflake would have, without reporting them (if that fails, the case's outcome
-says so, and the leak check reports and undoes them). Any other temporary table is the leak check's, whether its
-schema still exists (the run's, say: a leak on Snowflake too) or was dropped (a leak only on fakesnow, so a
-difference), and is left in place with `--keep-leaks`: the runner never drops what isn't the current case's.
-fakesnow's own temporary table (its column metadata) isn't listed: it's known by its OID, from before the run's
-first statement, not by its `_fs_` prefix, which a case's table can share.
+fakesnow's session catalog records the database and schema each temporary table was created in, and a temporary
+table goes with its schema, as on Snowflake (case `ddl.drop-schema-drops-temporary-table`), so dropping a case's
+schema drops its temporary tables on every target. Any other temporary table is the leak check's, and is left in
+place with `--keep-leaks`: the runner never drops what isn't the current case's. fakesnow's own temporary tables
+(its session catalog and column metadata) aren't listed: the session catalog doesn't map them to a name a case
+created, whatever their `_fs_` prefix, which a case's table can share.
 
 On Snowflake the runner only drops a leaked schema or temporary table that is named after the run (a temporary
 table, by its schema): the database may be shared, a schema with another name may not be the run's, and `DROP

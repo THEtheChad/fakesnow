@@ -178,13 +178,9 @@ class Session:
     """fakesnow's own object for the main session, for what SQL can't tell (see temporary_tables)."""
     names: Names = field(init=False)
     """The current case's names, whose {schema} is the case's own schema; the run's between cases."""
-    _fakesnow_own: frozenset[int] = field(init=False, default=frozenset())
-    """fakesnow only: the OIDs of its own temporary tables, which it creates as the session opens."""
 
     def __post_init__(self) -> None:
         self.names = self.run_names
-        if self.fakesnow_session:
-            self._fakesnow_own = frozenset(self._temporary_oids().values())
 
     @property
     def is_snowflake(self) -> bool:
@@ -202,13 +198,8 @@ class Session:
         return names
 
     def leave_case(self) -> str | None:
-        """Drop the case's schema and everything in it; why that failed, if it did (the leak check then reports it).
-
-        On fakesnow, also drop the temporary tables created in the case's schema, as dropping it does on Snowflake:
-        fakesnow keeps them (case ddl.drop-schema-drops-temporary-table), and they'd shadow later cases' tables.
-        Only those: any other temporary table, its schema dropped or not, is the leak check's to report (and, unless
-        leaks are kept, undo).
-        """
+        """Drop the case's schema and everything in it, its temporary tables included, as on Snowflake; why that
+        failed, if it did (the leak check then reports it)."""
         names, self.names = self.names, self.run_names
         if names is self.run_names:
             return None
@@ -216,41 +207,24 @@ class Session:
             self.conn.cursor().execute(f"drop schema if exists {names.database}.{names.schema} cascade")
         except snowflake.connector.errors.Error as e:
             return f"dropping the case's schema failed: {ErrorInfo.from_exception(e)}"
-        if not self.fakesnow_session:
-            return None
-        failed: list[str] = []
-        for name, owner in self.temporary_tables().items():
-            if owner == (names.database, names.schema):
-                try:
-                    self.conn.cursor().execute(f"drop table if exists temp.main.{quoted(name)}")
-                except Exception as e:  # in-process, fakesnow can raise more than the connector's errors
-                    failed.append(f"{name}: {ErrorInfo.from_exception(e)}")
-        return f"dropping the case's temporary tables failed: {'; '.join(failed)}" if failed else None
+        return None
 
-    def temporary_tables(self) -> dict[str, tuple[str, str] | None]:
-        """fakesnow only: the main session's temporary tables, each with the database and schema it was created in,
-        even if that's since been dropped; None if fakesnow didn't record it.
+    def temporary_tables(self) -> dict[tuple[str, str, str], int]:
+        """fakesnow only: the main session's temporary tables, by the database, schema and name each was created
+        with, and the OID of the DuckDB table that holds it, which a table replaced under the same name doesn't keep
+        (DuckDB gives the new one its own), and an INSERT or ALTER does.
 
-        DuckDB keeps every temporary table in one catalog (temp.main), so only fakesnow knows each one's schema.
-        Not fakesnow's own (its column metadata, temp.main._fs_columns_ext): those it had before the run's first
-        statement, known by OID, which DuckDB never reuses, rather than by name, which a case can share.
+        fakesnow holds each in a DuckDB temporary table of its own name, which its session catalog maps to the
+        name it was created with, while its schema exists: one whose schema is dropped is gone, as on Snowflake.
+        Not fakesnow's own temporary tables (the session catalog and column metadata), which it doesn't map.
         """
-        return {name: owner for name, (owner, _) in self.temporary_table_oids().items()}
-
-    def temporary_table_oids(self) -> dict[str, tuple[tuple[str, str] | None, int]]:
-        """fakesnow only: temporary_tables, each with its OID too, which a table replaced under the same name doesn't
-        keep (DuckDB gives the new one its own), and an INSERT or ALTER does."""
         assert self.fakesnow_session, "Snowflake lists temporary tables with SHOW TABLES"
-        owners = self.fakesnow_session().temporary_tables.owners()
-        oids = {name: oid for name, oid in self._temporary_oids().items() if oid not in self._fakesnow_own}
-        return {name: (_owner(owners.get(name)), oid) for name, oid in oids.items()}
-
-    def _temporary_oids(self) -> dict[str, int]:
-        """fakesnow only: the main session's temporary tables' OIDs, by name (unique among them)."""
+        live = self.fakesnow_session().catalog._store.live_temp_tables()  # noqa: SLF001
+        tables = {table.physical_name: name for name, table in live.items() if table.kind == "TABLE"}
         cur = self.conn.cursor()
         # DuckDB's catalog function, which fakesnow passes through
         cur.execute("select table_name, table_oid from duckdb_tables() where temporary")
-        return {str(name): int(oid) for name, oid in cur.fetchall()}
+        return {tables[str(physical)]: int(oid) for physical, oid in cur.fetchall() if str(physical) in tables}
 
     def restore(self) -> None:
         """Put the main session back in the current case's schema, if the connector reports it elsewhere."""
@@ -258,10 +232,6 @@ class Session:
             self.conn.schema or ""
         ).upper() != self.names.schema.upper():
             self.conn.cursor().execute(f"use schema {self.names.database}.{self.names.schema}")
-
-
-def _owner(owner: tuple[str | None, str | None] | None) -> tuple[str, str] | None:
-    return (str(owner[0]), str(owner[1])) if owner else None
 
 
 @contextmanager

@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 
 from fakesnow.instance import FakeSnow
-from fakesnow.temporary_tables import TemporaryTables
 from probes import targets
 from probes.cli import main, run
 from probes.compare import Status, classify, comparison_fingerprint
@@ -248,7 +247,9 @@ def test_keep_leaks_leaves_a_temporary_table_outside_the_case_schema():
     with open_target(FAKESNOW, names) as session:
         check = LeakCheck(session, cleanup=False)
         outcome = run_case(temporary_in_run_schema(names), session, check)
-        assert run_case(select("next", "select * from home_tt"), session, check).steps[0].error is None
+        # named in the run's schema: from the next case's own, as on Snowflake, it's out of reach unqualified
+        kept = select("next", f"select * from {{database}}.{names.schema}.home_tt")
+        assert run_case(kept, session, check).steps[0].error is None
     assert shown(outcome) == ("temporary table {database}.{run_schema}.HOME_TT left behind (kept)",)
 
 
@@ -377,7 +378,7 @@ def test_a_temporary_table_another_schema_owns_is_never_dropped_by_a_later_case(
         session.restore()
         check = LeakCheck(session, cleanup=False)
         outcome = run_case(select("unrelated"), session, check)
-        assert session.temporary_tables() == {"KEPT_TT": (names.database, "OUTSIDE")}
+        assert set(session.temporary_tables()) == {(names.database, "OUTSIDE", "KEPT_TT")}
     assert outcome.leaks == ()
 
 
@@ -400,7 +401,7 @@ def test_a_temporary_table_named_like_fakesnows_own_outside_the_case_schema_is_a
     with open_target(target, names) as session:
         check = LeakCheck(session, cleanup=cleanup)
         outcome = run_case(fs_named, session, check)
-        again = run_case(select("next", 'select * from "_fs_user"'), session, check)
+        again = run_case(select("next", f'select * from {{database}}.{names.schema}."_fs_user"'), session, check)
     fate = "undone" if cleanup else "kept"
     assert shown(outcome) == (f"temporary table {{database}}.{{run_schema}}._fs_user left behind ({fate})",)
     assert again.leaks == ()
@@ -410,8 +411,11 @@ def test_a_temporary_table_named_like_fakesnows_own_outside_the_case_schema_is_a
 def test_fakesnows_own_temporary_tables_arent_listed():
     with open_target(FAKESNOW, Names.new("PROBES")) as session:
         cur = session.conn.cursor()
+        # fakesnow creates its session catalog's temporary tables with the first temporary table
+        cur.execute("create temporary table own_tt (x int)")
+        cur.execute("drop table own_tt")
         cur.execute("select table_name from duckdb_tables() where temporary")
-        assert [row[0] for row in cur.fetchall()] == ["_fs_columns_ext"]
+        assert [row[0] for row in cur.fetchall()]
         assert session.temporary_tables() == {}
 
 
@@ -424,25 +428,6 @@ def test_a_temporary_table_with_a_quote_in_its_name_is_dropped_with_the_case(tar
         again = run_case(quoting, session, check)
     assert (outcome.notes, outcome.leaks) == ((), ())
     assert again.steps[0].error is None
-
-
-def test_a_failed_temporary_table_drop_is_a_note_and_keeps_the_outcome(monkeypatch: pytest.MonkeyPatch):
-    # how names were quoted before: a quote in one broke fakesnow's tokenizer, and the case's outcome with it
-    monkeypatch.setattr(targets, "quoted", lambda name: f'"{name}"')
-    # fakesnow now drops a schema's temporary tables with it, as Snowflake does; keep them, as it used to, so the
-    # runner drops this one itself
-    monkeypatch.setattr(TemporaryTables, "_drop_orphans", lambda self, in_transaction: None)
-    quoting = Case(id="quoting", description="d", sql=['create temporary table "a""b" (x int)', "select 1"])
-    with open_target(FAKESNOW, Names.new("PROBES")) as session:
-        check = LeakCheck(session)
-        outcome = run_case(quoting, session, check)
-        assert session.temporary_tables() == {}
-    assert len(outcome.steps) == 2
-    assert outcome.steps[1].result
-    assert len(outcome.notes) == 1
-    assert outcome.notes[0].startswith("dropping the case's temporary tables failed: a\"b: ")
-    # the leak check finds it still there, and drops it with its name quoted properly
-    assert shown(outcome) == ('temporary table {database}.{schema}.a"b left behind (undone)',)
 
 
 AUTOCOMMIT_OFF = Case(

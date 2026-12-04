@@ -166,8 +166,7 @@ class State:
     """Named after the run."""
     temporary_tables: Mapping[tuple[str, str, str], str] = field(default_factory=dict[tuple[str, str, str], str])
     """The main session's, as (database, schema, name) -> identity: on fakesnow its OID, on Snowflake its creation time
-    (SHOW TABLES' created_on, as a UTC instant), either of which a table replaced under the same name doesn't keep. On
-    fakesnow, also those whose schema is gone (see Session.temporary_tables), which on Snowflake went with it."""
+    (SHOW TABLES' created_on, as a UTC instant), either of which a table replaced under the same name doesn't keep."""
     context: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
     """The main session's role, warehouse and (on Snowflake) secondary roles."""
     parameters: Mapping[str, Parameter] | None = None
@@ -318,11 +317,7 @@ class LeakCheck:
         for kind, name in cur.fetchall():
             if not names.is_other_run(str(name)):
                 found[str(kind)].add(str(name))
-        # one fakesnow didn't record is in DuckDB's temp catalog, as far as anyone can tell
-        tables = {
-            (*(owner or ("temp", "main")), name): str(oid)
-            for name, (owner, oid) in self.session.temporary_table_oids().items()
-        }
+        tables = {name: str(oid) for name, oid in self.session.temporary_tables().items()}
         return replace(
             state, schemas=frozenset(found["schema"]), databases=frozenset(found["database"]), temporary_tables=tables
         )
@@ -352,12 +347,9 @@ class LeakCheck:
         old_tables, new_tables = before.temporary_tables, after.temporary_tables
         for database, schema, name in sorted(new_tables.keys() - old_tables.keys()):
             # Snowflake drops a permanent table of the same name if the temporary one is already gone: only in the
-            # run's schemas. fakesnow keeps temporary tables in temp.main, which holds nothing else.
-            if snowflake:
-                where = f"{quoted(database)}.{quoted(schema)}.{quoted(name)}"
-                undo = f"drop table if exists {where}" if mine(schema) else None
-            else:
-                undo = f"drop table if exists temp.main.{quoted(name)}"
+            # run's schemas
+            where = f"{quoted(database)}.{quoted(schema)}.{quoted(name)}"
+            undo = f"drop table if exists {where}" if mine(schema) else None
             yield Change(f"temporary table {database}.{schema}.{name}", "left behind", undo)
         for database, schema, name in sorted(old_tables.keys() - new_tables.keys()):
             # its rows are gone with it: there's nothing to put back
