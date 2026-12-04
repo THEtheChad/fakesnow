@@ -14,8 +14,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import snowflake.connector.errors
-from snowflake.connector._internal.type_codes import FIELD_ID_TO_NAME
 from snowflake.connector.cursor import SnowflakeCursor
+
+try:  # connector 5
+    from snowflake.connector._internal.type_codes import FIELD_ID_TO_NAME
+except ModuleNotFoundError:  # connector 4
+    from snowflake.connector.constants import FIELD_ID_TO_NAME  # pyright: ignore[reportPrivateImportUsage]
 
 _CODES_PREFIX = re.compile(r"^\d{6} \([0-9A-Za-z/]{2,5}\): ")
 
