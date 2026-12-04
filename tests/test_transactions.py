@@ -288,3 +288,22 @@ def test_autocommit_false_runtime_failure_keeps_transaction(
         commit(conn, cur)
         conn.rollback()
         assert cur.execute("SELECT count(*) FROM runtime_failure").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("end", ["COMMIT", "ROLLBACK"])
+def test_end_transaction_a_runtime_failure_aborted_beside_a_temporary_table(
+    conn: snowflake.connector.SnowflakeConnection, end: str
+):
+    # binding a statement reads the session's temporary tables, which DuckDB refuses in a transaction a runtime
+    # failure aborted, so ending it mustn't need them
+    with conn.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE runtime_failure_temp (id int)")
+        conn.autocommit(False)
+        cur.execute("BEGIN")
+        cur.execute("INSERT INTO runtime_failure_temp VALUES (1)")
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError):
+            cur.execute("INSERT INTO runtime_failure_temp VALUES ('x')")
+
+        cur.execute(end)
+        assert cur.execute("SELECT count(*) FROM runtime_failure_temp").fetchone() is not None
