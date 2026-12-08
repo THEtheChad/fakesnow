@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
@@ -396,6 +397,24 @@ def test_write_pandas_overwrite_auto_create(conn: snowflake.connector.SnowflakeC
 
         # the table is dropped and recreated, so only the new rows remain
         assert cur.fetchall() == [(2, 30)]
+
+
+@pytest.mark.parametrize(
+    ("table_name", "kwargs", "shown"),
+    [
+        ("missing_t", {}, '"missing_t"'),
+        ("T1", {"schema": "MISSING_S"}, "MISSING_S.T1"),
+        ('"Mixed_missing"', {"quote_identifiers": False}, '"Mixed_missing"'),
+    ],
+)
+def test_write_pandas_missing_table(
+    conn: snowflake.connector.SnowflakeConnection, table_name: str, kwargs: dict[str, Any], shown: str
+):
+    df = pd.DataFrame({"ID": [1]})
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, df, table_name, **kwargs)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+    assert f"Table '{shown}' does not exist" in str(excinfo.value)
 
 
 def sort_keys(sdict: str, indent: int | None = 2) -> str:
