@@ -136,8 +136,8 @@ class FakeSnowflakeCursor:
         self._prefetch_hook: Callable[[], None] | None = None
         # in the transaction _statement_transaction runs a statement in
         self._in_statement_transaction = False
-        # for write_pandas's load, the positions of its columns whose values are all strings, see _check_text_lengths
-        self._loaded_strings: frozenset[int] | None = None
+        # whether the statement running is one of several a statement is split into, eg: MERGE's
+        self._statement_split = False
 
     def __enter__(self) -> Self:
         return self
@@ -315,6 +315,7 @@ class FakeSnowflakeCursor:
             expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False)
 
             statements = self._transform_explode(expression)
+            self._statement_split = len(statements) > 1
             # Snowflake writes all of a MERGE, INSERT OVERWRITE or COPY INTO, or nothing when it fails
             atomic = isinstance(expression, exp.Copy) or (
                 len(statements) > 1 and isinstance(expression, (exp.Merge, exp.Insert))
@@ -552,6 +553,19 @@ class FakeSnowflakeCursor:
                 tables[key] = self._conn.catalog.stored_columns(table, self._conn._database, self._conn._logical_schema)
             return tables[key]
 
+        # A failed check aborts DuckDB's transaction, so in one the session has open, where Snowflake fails only the
+        # statement and the transaction goes on, only what Python can decide is checked, see settle_in_python: a
+        # single INSERT ... VALUES's string literals and binds, and a SELECT of constants' sized casts.
+        in_transaction = self._conn._in_transaction or (
+            not self._conn._autocommit and isinstance(expression, (exp.Insert, exp.Update, exp.Delete, exp.Merge))
+        )
+        if in_transaction and (
+            self._statement_split
+            or isinstance(expression, exp.Update)
+            or (isinstance(expression, exp.Insert) and not isinstance(expression.expression, exp.Values))
+        ):
+            return expression, None
+
         if written and target is not None and isinstance(expression, (exp.Insert, exp.Update)):
             catalog = self._conn.catalog
             # a transaction's view may be older than another connection's change, so what it reads isn't kept
@@ -559,15 +573,10 @@ class FakeSnowflakeCursor:
             if lengths := catalog.text_lengths(target, cache=cache):
                 table = text_length.table_name(written)
                 columns = functools.cache(lambda: catalog.column_defaults(target))
-                if isinstance(expression, exp.Insert) and self._loaded_strings is not None:
-                    # write_pandas's load of a dataframe, whose strings are checked as a file's are, see
-                    # pandas_tools._insert_df
-                    listed = expression.this.expressions if isinstance(expression.this, exp.Schema) else []
-                    loaded = {listed[i].name.lower() for i in self._loaded_strings if i < len(listed)}
-                    if lengths := {name: limit for name, limit in lengths.items() if name in loaded}:
-                        text_length.check_insert(expression, None, lengths, columns, stored, load="file", strings=True)
-                elif isinstance(expression, exp.Insert):
+                if isinstance(expression, exp.Insert):
                     text_length.check_insert(expression, table, lengths, columns, stored)
+                    if in_transaction:
+                        text_length.settle_in_python(expression, params)
                 else:
                     text_length.check_update(expression, table, lengths, columns, stored)
 
@@ -606,8 +615,13 @@ class FakeSnowflakeCursor:
                     expression.set("expression", text_length.wrap_checks(select, len(names), checks, names))
             return expression, None
 
-        if not (isinstance(expression, exp.Select) and text_length.checked_outputs(expression, 0, stored)):
+        if not (isinstance(expression, exp.Select) and (outputs := text_length.checked_outputs(expression, 0, stored))):
             # only a query's own result columns that are sized casts are checked
+            return expression, None
+        if in_transaction:
+            if not any(value for arg, value in expression.args.items() if arg != "expressions"):
+                # a SELECT of constants, which makes one row, so evaluates each cast once: the first too long fails
+                raise text_length.cast_error(outputs[0][2])
             return expression, None
         if not (names := self._result_names(expression, params)):
             return expression, None
@@ -764,6 +778,8 @@ class FakeSnowflakeCursor:
                     bound.target,
                     params,
                     purged,
+                    # a failed check would abort the transaction the session has open, see _check_text_lengths
+                    check_lengths=not self._conn._in_transaction,
                 )
                 relation = self._duck_conn.sql(sql)
                 assert relation is not None
@@ -1352,7 +1368,7 @@ class _ExpandedWidth:
     _SUBQUERY_ARGS = frozenset({"this", "alias", "joins"})
 
     def __init__(self, column_types: Sequence[tuple[str, str, str, str, str | None]]) -> None:
-        columns = collections.Counter((catalog, db, table.upper()) for catalog, db, table, *_ in column_types)
+        columns = collections.Counter((catalog, db, expr.fold_ascii(table)) for catalog, db, table, *_ in column_types)
         self._tables: dict[str, int] = {}
         for (*_, table), count in columns.items():
             self._tables[table] = max(count, self._tables.get(table, 0))
@@ -1393,12 +1409,12 @@ class _ExpandedWidth:
         ):
             # columns from somewhere the relations above don't include
             return self.UNKNOWN
-        widths = [(relation.alias_or_name.upper(), self._relation(relation)) for relation in relations]
+        widths = [(expr.fold_ascii(relation.alias_or_name), self._relation(relation)) for relation in relations]
         width = len(query.expressions) - len(stars)
         for star in stars:
             if isinstance(star, exp.Column) and isinstance(star.this, exp.Star):
                 # the widest of the relations of that name
-                width += max((w for name, w in widths if name == star.table.upper()), default=self.UNKNOWN)
+                width += max((w for name, w in widths if name == expr.fold_ascii(star.table)), default=self.UNKNOWN)
             else:
                 width += sum(w for _, w in widths)
         return width
@@ -1419,7 +1435,7 @@ class _ExpandedWidth:
         if not relation.db and (cte := _visible_cte(relation)) is not None:
             # a CTE visible where it's read is the relation, not a table of its name
             return self.of(cte)
-        return self._tables.get(relation.name.upper(), self.UNKNOWN)
+        return self._tables.get(expr.fold_ascii(relation.name), self.UNKNOWN)
 
 
 def _relations(relation: Expr, walked: set[int]) -> list[Expr]:
@@ -1445,7 +1461,7 @@ def _visible_cte(table: exp.Table) -> Expr | None:
     In a CTE only the CTEs declared before it in its WITH are visible, and itself in a WITH RECURSIVE; in a query's
     body, all of its WITH's CTEs; then the enclosing queries' WITHs.
     """
-    name = table.name.upper()
+    name = expr.fold_ascii(table.name)
     node: Expr = table
     while (parent := node.parent) is not None:
         if isinstance(parent, exp.With) and isinstance(node, exp.CTE):
@@ -1457,7 +1473,7 @@ def _visible_cte(table: exp.Table) -> Expr | None:
         else:
             visible = []
         for cte in reversed(visible):
-            if cte.alias_or_name.upper() == name:
+            if expr.fold_ascii(cte.alias_or_name) == name:
                 return cte.this
         node = parent
     return None

@@ -49,6 +49,15 @@ def decode_ident(name: str) -> str:
     return name.translate(_DECODE_MAP)
 
 
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", _ASCII_LOWER)
+
+
+def fold_ascii(name: str) -> str:
+    """A name with its ASCII letters in lower case, as DuckDB compares identifiers: never other letters, eg: Ä and ä
+    stay apart, as Snowflake keeps them."""
+    return name.translate(_ASCII_FOLD)
+
+
 def sql_decode(expr: str) -> str:
     """Return a DuckDB SQL expression that decodes PUA-encoded identifiers."""
     return f"translate({expr}, '{_PUA_LOWER}', '{_ASCII_LOWER}')"

@@ -13,7 +13,7 @@ from sqlglot import exp
 
 from fakesnow import info_schema
 from fakesnow.expr import decode_ident, sql_decode
-from fakesnow.transforms.text_length import MAX_LENGTH
+from fakesnow.transforms.text_length import DEFAULT_LENGTH
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -357,7 +357,7 @@ class TableMetadataStore:
         return [(name, default) for name, _, _, _, default, *_ in rows]
 
     def text_lengths(self, table: ResolvedTable, *, cache: bool = True) -> dict[str, int]:
-        """The length of each of a table's text columns declared shorter than Snowflake's maximum.
+        """The length of each of a table's text columns declared shorter than Snowflake's default length.
 
         Only lengths read with `cache` are kept, so lengths a transaction read from its snapshot, which may be older
         than the latest write, aren't used once it's over.
@@ -370,7 +370,7 @@ class TableMetadataStore:
             lengths = {
                 column.column_name: size
                 for column in self.read_column_metadata(table)
-                if (size := column.character_maximum_length) is not None and size < MAX_LENGTH
+                if (size := column.character_maximum_length) is not None and size < DEFAULT_LENGTH
             }
             if cache:
                 self._text_lengths[key] = lengths

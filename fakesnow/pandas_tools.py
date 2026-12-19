@@ -15,8 +15,11 @@ from snowflake.connector.errors import ProgrammingError
 from snowflake.connector.pandas_tools import build_location_helper
 from sqlglot import exp
 
+from fakesnow.catalog_store import ResolvedTable
 from fakesnow.conn import FakeSnowflakeConnection
-from fakesnow.expr import encode_ident
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES
+from fakesnow.expr import encode_ident, fold_ascii
+from fakesnow.transforms import text_length
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -113,6 +116,13 @@ def write_pandas(
         # the installed connector's check, raised before any SQL is sent
         for col in df.columns:
             _column_identifier(str(col), False)
+    if not quote_identifiers:
+        for col in df.columns:
+            if fold_ascii(str(col)) in _REJECTED_UNQUOTED_COLUMNS:
+                # the connector puts the name unquoted into its COPY INTO, or CREATE TABLE, which Snowflake can't parse
+                raise ProgrammingError(
+                    msg=f"SQL compilation error:\nsyntax error unexpected '{col}'.", errno=1003, sqlstate="42000"
+                )
 
     # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
@@ -148,7 +158,7 @@ def write_pandas(
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
     try:
-        count = _insert_df(conn, df, target_table, quote_identifiers=quote_identifiers)
+        count, rejected = _insert_df(conn, df, target_table, quote_identifiers=quote_identifiers, on_error=on_error)
         if target != name:
             conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
             conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")
@@ -161,10 +171,22 @@ def write_pandas(
         raise
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
+    if rejected:
+        # as COPY INTO's ON_ERROR = CONTINUE or SKIP_FILE reports a file with rows it rejected
+        errors, first_error, first_line = rejected
+        rows = len(df)
+        status = "PARTIALLY_LOADED" if count else "LOAD_FAILED"
+        limit = rows if on_error.lower() == "continue" else 1
+        copy_result = ("fakesnow/file0.txt", status, rows, count, limit, errors, first_error, first_line, None, None)
+        return (False, 1, rows, [copy_result])
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
 
     # return success
     return (True, len(mock_copy_results), count, mock_copy_results)
+
+
+# The words Snowflake can't parse as write_pandas's unquoted columns, checked on Snowflake 10.44
+_REJECTED_UNQUOTED_COLUMNS = SNOWFLAKE_RESERVED_NAMES | {"select", "from", "where", "values", "not"}
 
 
 # the connector binds a table name to IDENTIFIER(?), which takes unquoted and quoted names separated by dots, with
@@ -323,8 +345,9 @@ def _display(name: str) -> str:
     return name if _UPPER_CASE.fullmatch(name) else f'"{name}"'
 
 
-def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
-    """The DuckDB table an INSERT into table writes to, which is a temporary table if one shadows it."""
+def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> tuple[str, ResolvedTable | None]:
+    """The DuckDB table an INSERT into table writes to, which is a temporary table if one shadows it, and the table
+    the session catalog resolves it to."""
     encoded = table.transform(
         lambda e: exp.to_identifier(encode_ident(e.name), quoted=True) if isinstance(e, exp.Identifier) else e
     )
@@ -336,20 +359,24 @@ def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
         # as Snowflake reports for the connector's COPY INTO a missing table or schema
         parts = [part.name for part in (table.args.get("catalog"), table.args.get("db"), table.this) if part]
         raise _table_does_not_exist(parts) from None
-    return target
+    return target, bound.target
 
 
 def _quote(name: object) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table, *, quote_identifiers: bool) -> int:
+def _insert_df(
+    conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table, *, quote_identifiers: bool, on_error: str
+) -> tuple[int, tuple[int, str, int] | None]:
+    """Load the dataframe, returning the rows loaded and, for those ON_ERROR rejected, how many, the first's error
+    and its row."""
     import pandas as pd
 
     # The connector's COPY has an explicit target column list, not MATCH_BY_COLUMN_NAME, so check the target's exact
     # names first and fail as Snowflake does rather than with DuckDB's binder error.
     # compared as DuckDB stores them, encoded, as decoding would also turn a literal private-use character into a letter
-    duckdb_target = _duckdb_target(conn, table)
+    duckdb_target, resolved = _duckdb_target(conn, table)
     describe = conn._duck_conn.execute(f"DESCRIBE {duckdb_target}").fetchall()  # noqa: SLF001
     target_columns = {row[0] for row in describe}
     columns = [str(col) if quote_identifiers else str(col).upper() for col in df.columns]
@@ -368,11 +395,7 @@ def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table
     # we first convert the dicts to json strings. A pity we can't do something inside duckdb and avoid the dataframe
     # copy and transform in python.
 
-    # only a column of strings, whatever its dtype, eg: a categorical, is checked against a VARCHAR(n) length: any other
-    # value is written as text Snowflake may format differently, eg: a float or a dict as JSON
-    strings = frozenset(
-        i for i, (_, values) in enumerate(df.items()) if all(isinstance(value, str) for value in values.dropna())
-    )
+    df, rejected = _check_text_lengths(conn, df, columns, resolved, on_error)
 
     df = df.copy()
 
@@ -395,11 +418,54 @@ def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table
     try:
         # through the cursor, which resolves the table as the statement names it, eg: to a temporary table
         cur = conn.cursor()
-        # the connector loads the dataframe with COPY INTO, which fails on a string longer than its column
-        cur._loaded_strings = strings  # noqa: SLF001
         cur.execute(f"INSERT INTO {table.sql(dialect='snowflake')}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
         row = cur.fetchone()
         assert row is not None
-        return row[0]
+        return row[0], rejected
     finally:
         conn._duck_conn.unregister(df_view)  # noqa: SLF001
+
+
+def _check_text_lengths(
+    conn: FakeSnowflakeConnection,
+    df: pd.DataFrame,
+    columns: list[str],
+    target: ResolvedTable | None,
+    on_error: str,
+) -> tuple[pd.DataFrame, tuple[int, str, int] | None]:
+    """The rows to load, having checked the dataframe's strings against the target's VARCHAR(n) lengths, as the
+    connector's COPY INTO does: in Python, so a failure never aborts a transaction the session has open.
+
+    With ON_ERROR = ABORT_STATEMENT, the default, the first string too long fails the load. With CONTINUE the rows
+    without one load, and with SKIP_FILE none do, and either returns how many were rejected, the first's error and
+    its row. Any other ON_ERROR isn't checked. Only a column of strings, whatever its dtype, eg: a categorical, is
+    checked: any other value is written as text Snowflake may format differently, eg: a float or a dict as JSON.
+    """
+    mode = on_error.lower()
+    if target is None or mode not in ("abort_statement", "continue", "skip_file"):
+        return df, None
+    # outside a transaction, where a cached length can't be from before another connection changed it
+    lengths = conn.catalog.text_lengths(target, cache=not conn._in_transaction)  # noqa: SLF001
+    checked = [
+        (values, size)
+        for col, (_, values) in zip(columns, df.items(), strict=True)
+        if (limit := lengths.get(fold_ascii(encode_ident(col))))
+        and (size := limit[1])
+        and all(isinstance(value, str) for value in values.dropna())
+    ]
+    # each row's first string too long, by the row's position
+    failures: dict[int, tuple[int, str]] = {}
+    for values, size in checked:
+        for row, value in enumerate(values):
+            if isinstance(value, str) and len(value) > size:
+                # columns are checked left to right, so a row keeps its leftmost failure
+                failures.setdefault(row, (size, value))
+    if not failures:
+        return df, None
+    first = min(failures)
+    size, value = failures[first]
+    error = text_length.load_error(size, value)
+    if mode == "abort_statement":
+        raise error
+    keep = [row not in failures for row in range(len(df))] if mode == "continue" else [False] * len(df)
+    return df[keep], (len(failures), str(error.raw_msg), first + 1)

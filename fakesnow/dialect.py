@@ -9,6 +9,8 @@ from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 
+from fakesnow.expr import fold_ascii
+
 
 class _Snowflake(Snowflake):
     class Parser(Snowflake.Parser):
@@ -55,7 +57,7 @@ class FakesnowDuckDB(DuckDB):
         def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
             this = expression.this
             if this and this.is_string and "expressions" not in expression.args:
-                if this.name.lower() in SNOWFLAKE_RESERVED_NAMES:
+                if fold_ascii(this.name) in SNOWFLAKE_RESERVED_NAMES:
                     # a word Snowflake reserves is a name here, which sqlglot would parse as SQL, eg: NULL
                     return exp.to_identifier(this.name.upper(), quoted=True).sql(DuckDB)
                 # IDENTIFIER() holds a name, not SQL, so quote reserved words inside it like DuckDB does.
@@ -76,7 +78,7 @@ def check_table_names(expression: Expr) -> None:
 def check_unquoted_name(name: Expr | None) -> None:
     """Reject a name Snowflake rejects unquoted, such as GROUP or NULL."""
     if isinstance(name, exp.Null) or (
-        isinstance(name, exp.Identifier) and not name.quoted and name.name.lower() in SNOWFLAKE_RESERVED_NAMES
+        isinstance(name, exp.Identifier) and not name.quoted and fold_ascii(name.name) in SNOWFLAKE_RESERVED_NAMES
     ):
         raise snowflake.connector.errors.ProgrammingError(
             msg=f"SQL compilation error:\nsyntax error unexpected '{name.sql()}'.", errno=1003, sqlstate="42000"

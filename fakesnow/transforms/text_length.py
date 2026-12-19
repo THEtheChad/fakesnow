@@ -3,6 +3,8 @@ a string longer than n characters fails, it's never truncated.
 
 The checks are expressions DuckDB evaluates with the statement, so only statements that write to a column with
 a length, or that cast to one, change. A failed check raises DuckDB's error(), which `error` maps to Snowflake's.
+That aborts DuckDB's transaction, where Snowflake fails only the statement, so in a transaction the session has open
+only what Python can decide is checked, see settle_in_python.
 
 Only a value that is directly text Snowflake gives exactly as DuckDB does is checked, see is_checked: a string
 literal, a bind parameter of text, or a text column of a table. Anything else, eg: a function's result or a number
@@ -21,10 +23,11 @@ import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, exp
 
-from fakesnow.expr import decode_ident
+from fakesnow.expr import decode_ident, fold_ascii
 
-# Snowflake's maximum length, which a text type declared without one has: no string is longer
-MAX_LENGTH = 16777216
+# The length a text type declared without one has. It's Snowflake's default, not its maximum: VARCHAR(16777217) is
+# valid too. A length this long or longer isn't checked, so a string that long is never rejected.
+DEFAULT_LENGTH = 16777216
 
 TEXT_TYPES = (
     exp.DataType.Type.VARCHAR,
@@ -53,6 +56,9 @@ DIRECT_TABLE_ARGS = ("this", "db", "catalog", "alias", "joins")
 _LOAD_ERRNOS = {"csv": "100074/csv", "file": "100074"}
 _DML_ERRNO = "100078"
 
+# a check's meta: its length, errno and error head, see settle_in_python
+_CHECK_META = "fakesnow_text_length_check"
+
 # keeps the check's context and value apart, so the error never mistakes an identifier for part of the value
 _ERROR_TAG = "fakesnow: text length exceeded: "
 
@@ -73,7 +79,7 @@ _COLUMN_CHECK = sqlglot.parse_one(
 
 
 def declared_length(data_type: exp.DataType) -> int | None:
-    """The length of a text type: as declared, 1 for CHAR, or Snowflake's maximum. None for other types."""
+    """The length of a text type: as declared, 1 for CHAR, or Snowflake's default. None for other types."""
     if data_type.this not in TEXT_TYPES:
         return None
     if (size := data_type.find(exp.DataTypeParam)) and isinstance(size.this, exp.Literal) and size.this.is_int:
@@ -81,7 +87,7 @@ def declared_length(data_type: exp.DataType) -> int | None:
     if data_type.this in (exp.DataType.Type.CHAR, exp.DataType.Type.NCHAR) and not data_type.expressions:
         # Snowflake's CHAR is VARCHAR(1)
         return 1
-    return MAX_LENGTH
+    return DEFAULT_LENGTH
 
 
 def table_name(parts: list[str]) -> str:
@@ -136,7 +142,7 @@ def check_insert(
     else:
         names = [name for name, _ in columns()]
 
-    checked = [(i, lengths[name.lower()]) for i, name in enumerate(names) if name.lower() in lengths]
+    checked = [(i, lengths[fold_ascii(name)]) for i, name in enumerate(names) if fold_ascii(name) in lengths]
     rows = [row.expressions if isinstance(row, exp.Tuple) else [row] for row in source.expressions]
 
     def default(value: Expr, column: str) -> Expr | None:
@@ -209,7 +215,7 @@ def check_update(
 ) -> exp.Update:
     """Check the strings an UPDATE sets in the target's columns with a length, when they're checked values."""
     for eq in expression.expressions:
-        if not (isinstance(eq, exp.EQ) and (limit := lengths.get(eq.this.name.lower()))):
+        if not (isinstance(eq, exp.EQ) and (limit := lengths.get(fold_ascii(eq.this.name)))):
             continue
         column, size = limit
         value = eq.expression
@@ -297,32 +303,32 @@ def _is_stored_text_column(column: exp.Column, stored_columns: StoredColumns) ->
         return False
     if not (scope := column.find_ancestor(exp.Select, exp.Update)) or (tables := _direct_tables(scope)) is None:
         return False
-    name = column.name.lower()
+    name = fold_ascii(column.name)
     if isinstance(scope, exp.Select) and not column.table:
         own = _projection_of(column, scope)
-        if any(p is not own and isinstance(p, exp.Alias) and p.alias.lower() == name for p in scope.expressions):
+        if any(p is not own and isinstance(p, exp.Alias) and fold_ascii(p.alias) == name for p in scope.expressions):
             # it may be another select item's alias, which Snowflake reads in the same SELECT
             return False
     if column.table:
-        candidates = [t for t in tables if t.alias_or_name.lower() == column.table.lower()]
+        candidates = [t for t in tables if fold_ascii(t.alias_or_name) == fold_ascii(column.table)]
         columns = _table_columns(candidates[0], scope, stored_columns) if len(candidates) == 1 else None
     elif len(tables) == 1:
         columns = _table_columns(tables[0], scope, stored_columns)
     else:
         # of several tables, only one that has the column by its exact name, where they're all stored ones
         every = [_table_columns(table, scope, stored_columns) for table in tables]
-        having = [cols for cols in every if cols is not None and any(n.lower() == name for n, _ in cols)]
+        having = [cols for cols in every if cols is not None and any(fold_ascii(n) == name for n, _ in cols)]
         if any(cols is None for cols in every) or len(having) != 1:
             return False
         columns = [(n, text) for n, text in having[0] if n == column.name]
-    return columns is not None and any(n.lower() == name and text for n, text in columns)
+    return columns is not None and any(fold_ascii(n) == name and text for n, text in columns)
 
 
 def _table_columns(table: exp.Table, scope: Expr, stored_columns: StoredColumns) -> list[tuple[str, bool]] | None:
     """A stored table's columns, with whether each is text, for a table a statement reads directly."""
     if _cte_named(scope, table.name):
         return None
-    if table.name.lower() == _MERGE_CANDIDATES and (merged := scope.root().args.get(MERGE_SOURCE)):
+    if fold_ascii(table.name) == _MERGE_CANDIDATES and (merged := scope.root().args.get(MERGE_SOURCE)):
         # a MERGE's part reads its source's rows from the table it copied them to, as stored when that's a table
         source = sqlglot.parse_one(f"SELECT * FROM {merged}", read="snowflake").args["from_"].this
         if not (isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)):
@@ -362,7 +368,7 @@ def _direct_tables(scope: exp.Select | exp.Update) -> list[exp.Table] | None:
 def _cte_named(node: Expr, name: str) -> bool:
     """Whether a CTE of the name is defined in the node or any around it."""
     return any(
-        cte.alias.lower() == name.lower()
+        fold_ascii(cte.alias) == fold_ascii(name)
         for scope in [node, *_ancestors(node)]
         if isinstance(with_ := scope.args.get("with_"), exp.With)
         for cte in with_.expressions
@@ -389,9 +395,9 @@ def _select_texts(query: Expr, stored_columns: StoredColumns) -> Callable[[int],
             and not any(star.args.values())
             and tables is not None
             and len(tables) == 1
-            and (not qualifier or qualifier.lower() == tables[0].alias_or_name.lower())
+            and (not qualifier or fold_ascii(qualifier) == fold_ascii(tables[0].alias_or_name))
             and not _cte_named(query, tables[0].name)
-            and tables[0].name.lower() != _MERGE_CANDIDATES
+            and fold_ascii(tables[0].name) != _MERGE_CANDIDATES
             and (columns := stored_columns(tables[0])) is not None
         ):
             return lambda _: False
@@ -420,6 +426,10 @@ def error(e: duckdb.InvalidInputException) -> snowflake.connector.errors.Program
     if not msg.startswith(_ERROR_TAG):
         return None
     errno, head, value = json.loads(msg.removeprefix(_ERROR_TAG))
+    return _snowflake_error(errno, head, value)
+
+
+def _snowflake_error(errno: str, head: str, value: str) -> snowflake.connector.errors.ProgrammingError:
     if errno == _LOAD_ERRNOS["csv"]:
         # a CSV file's string is shown to its first 101 characters
         value = value[:101]
@@ -435,9 +445,53 @@ def error(e: duckdb.InvalidInputException) -> snowflake.connector.errors.Program
     )
 
 
+def load_error(size: int, value: str) -> snowflake.connector.errors.ProgrammingError:
+    """Snowflake's error for a loaded file's string that's too long, eg: write_pandas's."""
+    return _snowflake_error(_LOAD_ERRNOS["file"], str(size), value)
+
+
+def cast_error(item: Expr) -> snowflake.connector.errors.ProgrammingError:
+    """Snowflake's error for a SELECT item that's a sized cast of a string literal too long for it, see
+    checked_outputs."""
+    cast = item.this if isinstance(item, exp.Alias) else item
+    assert isinstance(cast, exp.Cast) and isinstance(cast.this, exp.Literal) and cast.this.is_string
+    return _snowflake_error(_DML_ERRNO, "", cast.this.this)
+
+
+def settle_in_python(expression: Expr, params: object) -> None:
+    """Settle an INSERT ... VALUES's checks without DuckDB, for a transaction the session has open, which a failed
+    check would abort, where Snowflake fails only the statement.
+
+    A string literal's, or a string bind parameter's, is decided here, raising Snowflake's error before anything
+    runs. Any other check is dropped, so the value is written as DuckDB writes it, unchecked.
+    """
+    for check in [node for node in expression.walk() if _CHECK_META in node.meta]:
+        size, errno, head, value = check.meta[_CHECK_META]
+        if isinstance(value, exp.Literal) and value.is_string:
+            text = value.this
+        elif (
+            isinstance(value, exp.Placeholder)
+            and isinstance(params, list)
+            and (placeholder := check.find(exp.Placeholder))
+            and 0 <= (index := _placeholder_index(expression, placeholder)) < len(params)
+            and isinstance(params[index], str)
+        ):
+            # the bind the placeholder takes, by its position among the statement's, which its check keeps
+            text = params[index]
+        else:
+            text = None
+        if text is not None and len(text) > size:
+            raise _snowflake_error(errno, head, text)
+        check.replace(value.copy())
+
+
+def _placeholder_index(expression: Expr, target: exp.Placeholder) -> int:
+    return next((i for i, p in enumerate(expression.find_all(exp.Placeholder, bfs=False)) if p is target), -1)
+
+
 def _checked_length(cast: exp.Cast) -> int | None:
     """The length a cast's string is checked against, None when it needs no check."""
-    if (size := declared_length(cast.to)) is None or size >= MAX_LENGTH or _fits(cast.this, size):
+    if (size := declared_length(cast.to)) is None or size >= DEFAULT_LENGTH or _fits(cast.this, size):
         return None
     return size
 
@@ -467,6 +521,14 @@ def _check(
         condition = check.find(exp.And)
         assert condition is not None
         condition.replace(condition.expression)
+    if load == "csv":
+        # Snowflake reads a backslash in an unenclosed field as an escape, by default, eg: \\ is one backslash, which
+        # DuckDB doesn't, so a field with one may be longer as DuckDB reads it: it isn't checked
+        condition, length = check.find(exp.And), check.find(exp.Length)
+        assert condition is not None and length is not None
+        text = length.this.copy()
+        backslash = exp.func("contains", text, exp.Literal.string("\\"))
+        condition.replace(exp.and_(condition.copy(), exp.Not(this=backslash)))
     if safe:
         for failure in check.find_all(exp.Anonymous):
             if failure.name.lower() == "error":
@@ -480,4 +542,10 @@ def _check(
     for column in list(check.find_all(exp.Column)):
         if column.name in replacements:
             column.replace(replacements[column.name].copy())
+    check.meta[_CHECK_META] = (
+        size,
+        _LOAD_ERRNOS[load] if load else _DML_ERRNO,
+        str(size) if load else error_prefix,
+        value,
+    )
     return check

@@ -31,7 +31,7 @@ from fakesnow.catalog_store import (
     TableMetadataStore,
     TempTable,
 )
-from fakesnow.expr import decode_ident
+from fakesnow.expr import decode_ident, fold_ascii
 from fakesnow.transforms import show, text_length
 from fakesnow.transforms.transforms import SNOWFLAKE_TYPE, SUCCESS_NOP, describe_table, describe_table_sql
 
@@ -46,8 +46,8 @@ __all__ = [
 ]
 
 
-# The args a CTAS's SELECT and its table may have for it to keep its source columns' lengths, see
-# SessionCatalog._source_text_lengths. Any other arg that's set, eg: WITH, a join or a sample, means it doesn't.
+# The args a CTAS's SELECT and its table may have for it to keep its source columns' metadata, see
+# SessionCatalog._source_column_metadata. Any other arg that's set, eg: WITH, a join or a sample, means it doesn't.
 CTAS_SOURCE_SELECT_ARGS = (
     "expressions",
     "from_",
@@ -141,12 +141,12 @@ class SessionCatalog:
         return self._store.resolve_qualified_temp(database, schema, table)
 
     def text_lengths(self, target: ResolvedTable, *, cache: bool = True) -> dict[str, tuple[str, int]]:
-        """The target's text columns with a length, by lower case name as DuckDB matches them, with their names.
+        """The target's text columns with a length, by name as DuckDB matches them (see fold_ascii), with their names.
 
         Without `cache`, eg: in a transaction, whose view may be older than another connection's change, the lengths
         read aren't kept for later.
         """
-        return {name.lower(): (name, size) for name, size in self._store.text_lengths(target, cache=cache).items()}
+        return {fold_ascii(name): (name, size) for name, size in self._store.text_lengths(target, cache=cache).items()}
 
     def stored_columns(
         self, table: exp.Table, current_database: str | None, current_schema: str | None
@@ -158,12 +158,16 @@ class SessionCatalog:
         if (
             isinstance(catalog, exp.Identifier)
             and isinstance(db, exp.Identifier)
-            and catalog.name.lower() == TEMP_CATALOG
-            and db.name.lower() == TEMP_SCHEMA
+            and fold_ascii(catalog.name) == TEMP_CATALOG
+            and fold_ascii(db.name) == TEMP_SCHEMA
         ):
             # bound to a temporary table's physical name
             resolved = next(
-                (t for t in self._store.live_temp_tables().values() if t.physical_name.lower() == table.name.lower()),
+                (
+                    t
+                    for t in self._store.live_temp_tables().values()
+                    if fold_ascii(t.physical_name) == fold_ascii(table.name)
+                ),
                 None,
             )
         else:
@@ -461,12 +465,12 @@ class SessionCatalog:
 
         _check_select_columns_named(expression)
         if kind == "TABLE":
-            # what the statement declares, eg: a cast, takes precedence over a source column's length
+            # what the statement declares, eg: a cast, takes precedence over a source column's metadata
             declared = {column.column_name for column in column_metadata}
             column_metadata = [
                 *(
                     column
-                    for column in self._source_text_lengths(expression, current_database, current_schema, live)
+                    for column in self._source_column_metadata(expression, current_database, current_schema, live)
                     if column.column_name not in declared
                 ),
                 *column_metadata,
@@ -492,17 +496,18 @@ class SessionCatalog:
             effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
         return resolved
 
-    def _source_text_lengths(
+    def _source_column_metadata(
         self,
         expression: exp.Create,
         current_database: str | None,
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
     ) -> list[ColumnMetadata]:
-        """The lengths a CTAS's bare columns, or a CLONE's, keep from the one table they're selected from.
+        """The VARCHAR lengths and declared types, eg: ARRAY or TIMESTAMP_LTZ, a CTAS's bare columns, or a CLONE's,
+        keep from the one table they're selected from.
 
         Only a single plain SELECT from one stored table, with nothing that could rename, add or hide a column, is
-        followed, and only a column read by its exact name. Anything else gives no length, so is unlimited.
+        followed, and only a column read by its exact name. Anything else keeps neither, as DuckDB describes it.
         """
         query = expression.expression
         if isinstance(query, exp.Subquery) and not any(v for k, v in query.args.items() if k != "this"):
@@ -527,12 +532,12 @@ class SessionCatalog:
                 return []
         elif source is None or self._store.permanent_relation_kind(*source.logical_name) != "TABLE":
             return []
-        lengths = {
-            column.column_name: column.character_maximum_length
+        metadata = {
+            column.column_name: column
             for column in self._store.read_column_metadata(source)
-            if column.character_maximum_length is not None
+            if column.character_maximum_length is not None or column.data_type is not None
         }
-        if not lengths:
+        if not metadata:
             return []
 
         names = {table.name, table.alias_or_name}
@@ -543,7 +548,7 @@ class SessionCatalog:
                 if any(item.args.values()):
                     # EXCLUDE, ILIKE, REPLACE, RENAME or anything else changes which columns it gives, and how
                     return []
-                columns += [ColumnMetadata(name, character_maximum_length=size) for name, size in lengths.items()]
+                columns += metadata.values()
                 continue
             column = item.unalias()
             if not (
@@ -551,13 +556,13 @@ class SessionCatalog:
                 and isinstance(column.this, exp.Identifier)
                 and not any(value for arg, value in column.args.items() if arg not in ("this", "table"))
                 and (not column.table or column.table in names)
-                and (size := lengths.get(column.name)) is not None
+                and (source_column := metadata.get(column.name)) is not None
             ):
                 continue
-            if not column.table and any(alias.upper() == column.name.upper() for alias in aliases):
+            if not column.table and any(fold_ascii(alias) == fold_ascii(column.name) for alias in aliases):
                 # it might read another select item's alias
                 continue
-            columns.append(ColumnMetadata(item.alias_or_name, character_maximum_length=size))
+            columns.append(source_column._replace(column_name=item.alias_or_name))
         return columns
 
     def _prepare_create_view(
@@ -1247,7 +1252,8 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
                 col = col.this
             declared = col.to if isinstance(col, exp.Cast) else None
             # only a cast of the whole item gives it a length, an inner one, eg: LENGTH('ab'::VARCHAR(2)), doesn't. A
-            # concatenation of cast text is text without a length.
+            # concatenation of cast text is as long as its parts together, see _concatenated_length, or else has
+            # the default length.
             if single_query and isinstance(declared, exp.DataType) and declared.this in text_types:
                 dts = [declared]
             elif (
@@ -1255,7 +1261,8 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
                 and isinstance(col, (exp.DPipe, exp.Concat))
                 and any(dt.this in text_types for dt in col.find_all(exp.DataType))
             ):
-                dts = [exp.DataType.build("VARCHAR")]
+                size = _concatenated_length(col)
+                dts = [exp.DataType.build(f"VARCHAR({size})" if size is not None else "VARCHAR")]
             else:
                 dts = []
 
@@ -1279,10 +1286,30 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
             columns.append(ColumnMetadata(col_name, data_type=data_type))
             continue
 
-        size = text_length.declared_length(dts[0]) or text_length.MAX_LENGTH
+        size = text_length.declared_length(dts[0]) or text_length.DEFAULT_LENGTH
         columns.append(ColumnMetadata(col_name, character_maximum_length=size))
 
     return columns
+
+
+def _concatenated_length(node: Expr) -> int | None:
+    """The length Snowflake gives a concatenation, with || or CONCAT, of sized text casts and string literals: its
+    parts' lengths together, eg: VARCHAR(5) for 'ab'::VARCHAR(2) || 'cde'. None for any other part, or a length as
+    long as the default, which isn't checked.
+    """
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Cast):
+        size = text_length.declared_length(node.to)
+    elif isinstance(node, exp.Literal) and node.is_string:
+        size = len(node.this)
+    elif isinstance(node, (exp.DPipe, exp.Concat)):
+        parts = [node.this, node.expression] if isinstance(node, exp.DPipe) else node.expressions
+        sizes = [_concatenated_length(part) for part in parts]
+        size = None if None in sizes else sum(s for s in sizes if s is not None)
+    else:
+        size = None
+    return size if size is not None and size < text_length.DEFAULT_LENGTH else None
 
 
 def _declared_type(data_type: exp.DataType) -> str | None:

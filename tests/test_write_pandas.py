@@ -1149,16 +1149,15 @@ def test_write_pandas_auto_create_unquoted_column_name_snowflake_accepts(
         assert cur.fetchall() == [(7,)]
 
 
-@pytest.mark.xfail(
-    reason=(
-        "write_pandas doesn't check an unquoted column name against the words Snowflake reserves, so it accepts it "
-        "or, with auto_create_table, fails with another error. #482's check covers only some of these words, not "
-        "select, from, where, values or not, and doesn't run on write_pandas's columns"
-    ),
-    strict=True,
-)
 @pytest.mark.parametrize("auto_create_table", [False, True])
-@pytest.mark.parametrize("name", ["group", "order", "qualify", "null", "select", "from", "where", "values", "not"])
+# Snowflake 10.44 rejects these too, and check and unique, but in CREATE TABLE from where their type starts
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("group", "order", "qualify", "null", "select", "from", "where", "values", "not"),
+        *("all", "any", "by", "column", "create", "ilike", "in", "is", "some", "table", "tablesample", "to"),
+    ],
+)
 def test_write_pandas_unquoted_column_name_reserved_by_snowflake(
     conn: snowflake.connector.SnowflakeConnection, name: str, auto_create_table: bool
 ):

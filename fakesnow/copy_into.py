@@ -19,7 +19,7 @@ import fakesnow.transforms.stage as stage
 import fakesnow.transforms.text_length as text_length
 from fakesnow import logger
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB
-from fakesnow.expr import decode_ident, encode_ident
+from fakesnow.expr import decode_ident, encode_ident, fold_ascii
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
 from fakesnow.transforms.file_format import lookup_file_format
@@ -41,10 +41,14 @@ def copy_into(
     target: ResolvedTable,
     params: MutableParams | None = None,
     purged: list[str] | None = None,
+    *,
+    check_lengths: bool = True,
 ) -> str:
     """The SQL for COPY INTO's result, having loaded its files.
 
     The internal files it should purge are added to `purged`, for the caller to remove once the load is committed.
+    Without `check_lengths`, eg: in a transaction the session has open, which a failed check would abort, a string
+    longer than its VARCHAR(n) column isn't checked.
     """
     cparams = _params(
         expr, params, duck_conn=duck_conn, current_database=current_database, current_schema=current_schema
@@ -96,13 +100,13 @@ def copy_into(
     # a load runs in a transaction, so its view of the lengths isn't cached, and a transformation's values aren't a
     # file's own text, so aren't checked
     transformed = isinstance(expr.args["files"][0], exp.Subquery)
-    lengths = {} if transformed else catalog.text_lengths(target, cache=False)
+    lengths = {} if transformed or not check_lengths else catalog.text_lengths(target, cache=False)
     columns = functools.cache(lambda: catalog.column_defaults(target))
     if lengths and isinstance(cparams.file_format, ReadCSV):
         # Snowflake counts a CSV field's own text, which DuckDB would read as, eg: a number, so read it as text
         listed = expr.this.expressions if isinstance(expr.this, exp.Schema) else []
         names = [column.name for column in listed] or [name for name, _ in columns()]
-        text_fields = tuple(i for i, name in enumerate(names) if name.lower() in lengths)
+        text_fields = tuple(i for i, name in enumerate(names) if fold_ascii(name) in lengths)
         # the fields the INSERT reads by name, or those up to the last read as text
         named_fields = len(listed) or max(text_fields, default=-1) + 1
         file_format = dataclasses.replace(cparams.file_format, named_fields=named_fields, text_fields=text_fields)

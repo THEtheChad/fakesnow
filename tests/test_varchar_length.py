@@ -514,6 +514,7 @@ def test_create_table_as_keeps_length(cur: snowflake.connector.cursor.SnowflakeC
     [
         # a cast inside a CTAS's column doesn't give it a length, only one of the whole column does
         ("create table example as select length('ab'::varchar(2)) as v", "100"),
+        # a concatenation is as long as its parts together, VARCHAR(6) here, see test_create_table_as_concatenation
         ("create table example as select 'ab'::varchar(2) || 'cdef' as v", "'abcdef'"),
         (
             "create table example as select case when 'ab'::varchar(2) = 'ab' then 'longstring' else 'x' end as v",
@@ -1974,3 +1975,196 @@ def test_copy_into_csv_text_fields(
     cur.execute(f"{copy} from @{stage} file_format=(type=csv {options})")
     cur.execute("select * from example order by 2")
     assert cur.fetchall() == expected
+
+
+# --- a failed check in a transaction the session has open, where Snowflake fails only the statement
+
+
+def test_sized_cast_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table keepme (i int)")
+    cur.execute("begin")
+    cur.execute("insert into keepme values (1)")
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select 'abc'::varchar(2)")
+    assert message(excinfo.value) == "100078 (22000): String 'abc' is too long and would be truncated"
+
+    # the transaction goes on, and commits both rows
+    cur.execute("insert into keepme values (2)")
+    cur.execute("commit")
+    cur.execute("select * from keepme order by i")
+    assert cur.fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("autocommit", [True, False])
+def test_insert_in_a_transaction(_fakesnow: None, autocommit: bool):
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table keepme (i int, v varchar(2))")
+        if autocommit:
+            cur.execute("begin")
+        else:
+            conn.autocommit(False)
+        cur.execute("insert into keepme values (1, 'ok')")
+        for statement, params in [
+            ("insert into keepme values (2, 'no'), (3, 'abc')", None),
+            ("insert into keepme (i, v) values (?, ?)", [4, "abc"]),
+        ]:
+            with pytest.raises(ProgrammingError) as excinfo:
+                cur.execute(statement, params)
+            assert message(excinfo.value) == (
+                "100078 (22000): DML operation to table KEEPME failed on column V with error: "
+                "String 'abc' is too long and would be truncated"
+            )
+        cur.execute("insert into keepme values (5, 'ok')")
+        conn.commit()
+        cur.execute("select * from keepme order by i")
+        assert cur.fetchall() == [(1, "ok"), (5, "ok")]
+
+
+# Snowflake fails these with 100078 or 100074 and the transaction goes on, but DuckDB evaluates the values, and a check
+# failing there would abort its transaction, so in one the session has open they're written unchecked
+NOT_CHECKED_IN_A_TRANSACTION = pytest.mark.xfail(
+    raises=pytest.fail.Exception,
+    reason="in a transaction the session has open, only a string literal or bind INSERT ... VALUES writes is checked",
+    strict=True,
+)
+
+
+@NOT_CHECKED_IN_A_TRANSACTION
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "update t set v = (select v from src)",
+        "merge into t using src on t.v = src.v when not matched then insert (v) values (src.v)",
+        "insert into t select v from src",
+        "copy into t from @varchar_length_tx/long.csv file_format=(type=csv)",
+    ],
+)
+def test_not_checked_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeCursor, statement: str):
+    cur.execute("create table keepme (i int)")
+    cur.execute("create table t (v varchar(2))")
+    cur.execute("create table src (v varchar(10))")
+    cur.execute("insert into src values ('abc')")
+    cur.execute("create stage varchar_length_tx")
+    _put(cur, "varchar_length_tx", {"long.csv": "abc\n"})
+    cur.execute("begin")
+    cur.execute("insert into keepme values (1)")
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(statement)
+    assert excinfo.value.errno in (100074, 100078)
+    cur.execute("insert into keepme values (2)")
+    cur.execute("commit")
+    cur.execute("select * from keepme order by i")
+    assert cur.fetchall() == [(1,), (2,)]
+
+
+def test_write_pandas_in_a_transaction(conn: snowflake.connector.SnowflakeConnection):
+    cur = conn.cursor()
+    cur.execute("create table keepme (i int)")
+    cur.execute("create table t (V varchar(2))")
+    cur.execute("begin")
+    cur.execute("insert into keepme values (7)")
+    with pytest.raises(ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"V": ["abc"]}), "T")
+    assert message(excinfo.value) == "100074 (54000): User character length limit (2) exceeded by string 'abc'"
+
+    # the transaction goes on, so its rollback discards both rows
+    cur.execute("insert into keepme values (8)")
+    cur.execute("rollback")
+    cur.execute("select count(*) from keepme")
+    assert cur.fetchall() == [(0,)]
+
+
+# --- names match as DuckDB and Snowflake match them: only ASCII letters' case can differ, and only when unquoted
+
+
+def test_column_named_like_another_in_another_case(conn: snowflake.connector.SnowflakeConnection):
+    # "Ä" and "ä" are two columns, and only "Ä" has a length
+    cur = conn.cursor()
+    cur.execute('create table example ("Ä" varchar(1), "ä" varchar)')
+    cur.execute("""insert into example ("ä") values ('abcd')""")
+    cur.execute("""update example set "ä" = 'abcdef'""")
+    snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ä": ["abcd"]}), "EXAMPLE")
+    cur.execute('select "ä" from example order by "ä"')
+    assert cur.fetchall() == [("abcd",), ("abcdef",)]
+
+
+# --- write_pandas's ON_ERROR
+
+
+@pytest.mark.parametrize(
+    ("on_error", "status", "loaded", "limit"),
+    [("continue", "PARTIALLY_LOADED", [("x",)], 2), ("skip_file", "LOAD_FAILED", [], 1)],
+)
+def test_write_pandas_on_error(
+    conn: snowflake.connector.SnowflakeConnection, on_error: str, status: str, loaded: list, limit: int
+):
+    cur = conn.cursor()
+    cur.execute("create table target (V varchar(2))")
+
+    result = snowflake.connector.pandas_tools.write_pandas(
+        conn, pd.DataFrame({"V": ["abc", "x"]}), "TARGET", on_error=on_error
+    )
+
+    message = "User character length limit (2) exceeded by string 'abc'"
+    assert result[:3] == (False, 1, 2)
+    # the file, as Snowflake names the connector's, isn't compared
+    assert result[3][0][1:] == (status, 2, len(loaded), limit, 1, message, 1, None, None)
+    cur.execute("select * from target")
+    assert cur.fetchall() == loaded
+
+
+# --- a CSV field's escapes
+
+
+def test_copy_into_csv_escape(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # Snowflake reads the unenclosed field a\\ as a\, two characters, which fit
+    cur.execute("create table example (v varchar(2))")
+    cur.execute("create stage varchar_length_escape")
+    _put(cur, "varchar_length_escape", {"esc.csv": b"a\\\\\n"})
+
+    cur.execute("copy into example from @varchar_length_escape file_format=(type=csv)")
+    assert cur.fetchall()[0][1:4] == ("LOADED", 1, 1)
+
+
+# --- lengths Snowflake gives a CTAS's columns
+
+
+@pytest.mark.parametrize(
+    ("expression", "described", "too_long"),
+    [
+        ("'ab'::varchar(2) || 'cd'::varchar(3)", "VARCHAR(5)", "abcdef"),
+        ("concat('a'::varchar(1), 'b'::varchar(2), 'c'::varchar(3))", "VARCHAR(6)", "abcdefg"),
+        ("'ab'::varchar(2) || 'xyz'", "VARCHAR(5)", "abcdef"),
+        ("('ab'::varchar(2) || 'cd'::varchar(3)) || 'e'::varchar(1)", "VARCHAR(6)", "abcdefg"),
+    ],
+)
+def test_create_table_as_concatenation(
+    cur: snowflake.connector.cursor.SnowflakeCursor, expression: str, described: str, too_long: str
+):
+    # a concatenation is as long as its parts together
+    cur.execute(f"create table example as select {expression} as v")
+    cur.execute("describe table example")
+    assert [row[:2] for row in cur.fetchall()] == [("V", described)]
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(f"insert into example values ('{too_long}')")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (100078, "22000")
+
+
+def test_longer_than_the_default_length(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # 16777216 is the default length, not the maximum
+    cur.execute("create table example (v varchar(16777217))")
+    cur.execute("insert into example values ('abc')")
+    cur.execute("describe table example")
+    assert [row[:2] for row in cur.fetchall()] == [("V", "VARCHAR(16777217)")]
+
+
+@pytest.mark.parametrize("select", ["*", "v, a as b, t, o"])
+def test_create_table_as_keeps_declared_types(cur: snowflake.connector.cursor.SnowflakeCursor, select: str):
+    cur.execute("create table src (v varchar(1), a array, t timestamp_ltz, o object)")
+    cur.execute(f"create table example as select {select} from src")
+    cur.execute("describe table example")
+    assert [row[1] for row in cur.fetchall()] == ["VARCHAR(1)", "ARRAY", "TIMESTAMP_LTZ(9)", "OBJECT"]
