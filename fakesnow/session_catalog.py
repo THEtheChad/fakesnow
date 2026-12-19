@@ -200,6 +200,11 @@ class SessionCatalog:
                 _commit=lambda in_tx: self._apply_effects(effects, in_transaction=in_tx),
             )
 
+        if isinstance(expression, (exp.Transaction, exp.Commit, exp.Rollback)):
+            # names nothing, and a ROLLBACK must run in a transaction a runtime error aborted, where DuckDB refuses
+            # to read the session catalog
+            return make_bound(expression, None)
+
         live = self._store.live_temp_tables()
         skip_ids: set[int] = set()
 
