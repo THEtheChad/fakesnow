@@ -1290,12 +1290,14 @@ def _concatenated_length(node: Expr) -> int | None:
         size = max(len(node.this), 1)
     elif type(node) in (exp.DPipe, exp.Concat, exp.ConcatWs):
         parts = [node.this, node.expression] if isinstance(node, exp.DPipe) else list(node.expressions)
-        separators = 0
+        sizes = []
         if isinstance(node, exp.ConcatWs):
             separator, *parts = parts
-            separators = len(parts) - 1
-            parts += [separator] * separators
-        sizes = [_concatenated_length(part) for part in parts] if parts else [None]
+            if len(parts) > 1:
+                # sized once, however many times it's repeated, so nested separators stay linear
+                separator_size = _concatenated_length(separator)
+                sizes.append(None if separator_size is None else separator_size * (len(parts) - 1))
+        sizes += [_concatenated_length(part) for part in parts] if parts else [None]
         size = None if None in sizes else sum(s for s in sizes if s is not None)
     else:
         size = None
