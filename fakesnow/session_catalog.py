@@ -770,7 +770,9 @@ class SessionCatalog:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
                 return None, new_target
 
-            self._prepare_alter_columns(expression, resolved, effects)
+            if found_kind is not None:
+                # ALTER ... IF EXISTS on a missing table changes nothing, so records no column metadata
+                self._prepare_alter_columns(expression, resolved, effects)
             return None, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):

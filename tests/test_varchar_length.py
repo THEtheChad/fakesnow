@@ -2168,3 +2168,72 @@ def test_create_table_as_keeps_declared_types(cur: snowflake.connector.cursor.Sn
     cur.execute(f"create table example as select {select} from src")
     cur.execute("describe table example")
     assert [row[1] for row in cur.fetchall()] == ["VARCHAR(1)", "ARRAY", "TIMESTAMP_LTZ(9)", "OBJECT"]
+
+
+def test_columns_named_alike_but_for_a_non_ascii_letters_case(conn: snowflake.connector.SnowflakeConnection):
+    # "é" and "É" are two columns, and only "É" is as short as VARCHAR(2)
+    cur = conn.cursor()
+    cur.execute('create table example ("é" varchar(10), "É" varchar(2))')
+    cur.execute("""insert into example ("é", "É") values ('12345', 'ab')""")
+    cur.execute("insert into example values ('12345', 'ab')")
+    cur.execute("""update example set "é" = '12345'""")
+    cur.execute("create stage varchar_length_accents")
+    _put(cur, "varchar_length_accents", {"a.csv": "12345,ab\n"})
+    cur.execute("copy into example from @varchar_length_accents file_format=(type=csv)")
+    snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"é": ["12345"], "É": ["ab"]}), "EXAMPLE")
+    cur.execute("select * from example")
+    assert cur.fetchall() == [("12345", "ab")] * 4
+
+
+def test_cast_of_a_column_named_like_a_text_one(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # "é" isn't text, so its cast isn't checked, though "É" is text
+    cur.execute('create table example ("é" float, "É" varchar)')
+    cur.execute("insert into example values (1.0, 'a')")
+    cur.execute('select cast("é" as varchar(2)) from example')
+    # Snowflake gives '1', fakesnow DuckDB's '1.0'
+    assert len(cur.fetchall()) == 1
+
+
+@pytest.mark.xfail(
+    raises=(ProgrammingError, AssertionError),
+    reason="fakesnow reads a CSV file with fewer fields than the table as upstream does: 002043, or 000904 for a "
+    "column list, where Snowflake fails with 100080 or loads it",
+    strict=True,
+)
+@pytest.mark.parametrize(
+    ("table", "file", "statement", "loaded"),
+    [
+        ("(a int, b varchar(5))", "42\n", "copy into example from @varchar_length_narrow", None),
+        ("(a int, b varchar(5))", "42\n", "copy into example (a, b) from @varchar_length_narrow", 1),
+        (
+            "(a varchar(5), b varchar(5))",
+            "a,b\n",
+            "copy into example from @varchar_length_narrow file_format=(type=csv skip_header=1)",
+            0,
+        ),
+        ("(a varchar(5), b varchar(5))", "", "copy into example from @varchar_length_narrow", 0),
+    ],
+)
+def test_copy_into_csv_narrower_than_the_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, table: str, file: str, statement: str, loaded: int | None
+):
+    # never DuckDB's own error, which naming more fields than the file has raises
+    cur.execute(f"create table example {table}")
+    cur.execute("create stage varchar_length_narrow")
+    _put(cur, "varchar_length_narrow", {"narrow.csv": file})
+    if loaded is None:
+        with pytest.raises(ProgrammingError) as excinfo:
+            cur.execute(statement)
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (100080, "22000")
+    else:
+        cur.execute(statement)
+        assert cur.fetchall()[0][1:4] == ("LOADED", loaded, loaded)
+
+
+def test_alter_table_if_exists_of_a_missing_table_records_nothing(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # fakesnow's own column metadata: ALTER ... IF EXISTS of a missing table changes nothing, so records nothing
+    cur.execute("alter table if exists never_exists add column x varchar(5), y array")
+    cur.execute(
+        "select count(*) from _fs_global._fs_information_schema._fs_columns_ext where ext_table_name = 'NEVER_EXISTS'"
+    )
+    assert cur.fetchall() == [(0,)]

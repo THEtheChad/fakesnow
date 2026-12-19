@@ -109,8 +109,13 @@ def copy_into(
         text_fields = tuple(i for i, name in enumerate(names) if fold_ascii(name) in lengths)
         # the fields the INSERT reads by name, or those up to the last read as text
         named_fields = len(listed) or max(text_fields, default=-1) + 1
-        file_format = dataclasses.replace(cparams.file_format, named_fields=named_fields, text_fields=text_fields)
-        cparams = dataclasses.replace(cparams, file_format=file_format)
+        if all(_csv_width(duck_conn, cparams.file_format, url) >= named_fields for url in urls):
+            file_format = dataclasses.replace(cparams.file_format, named_fields=named_fields, text_fields=text_fields)
+            cparams = dataclasses.replace(cparams, file_format=file_format)
+        else:
+            # a file has fewer fields than that, which DuckDB can't read by those names: it's read as upstream
+            # reads it, unchecked, and fails or loads as it does there
+            lengths = {}
 
     inserts = _inserts(expr, cparams, urls, parquet_info)
     if lengths:
@@ -590,6 +595,13 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
             p.parent.parent.args["this"] = field
 
     return expr
+
+
+def _csv_width(duck_conn: DuckDBPyConnection, file_format: ReadCSV, url: str) -> int:
+    """The number of fields DuckDB finds in a CSV file, as it reads it without names: an error reading it is the one
+    reading it to load it raises."""
+    read = exp.select("*").from_(file_format.read_expression(url)).sql(dialect="duckdb")
+    return len(duck_conn.execute(f"DESCRIBE {read}").fetchall())
 
 
 def handle_csv(options: dict[str, Any]) -> ReadCSV:
