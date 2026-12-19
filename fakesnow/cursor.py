@@ -590,7 +590,11 @@ class FakeSnowflakeCursor:
         except duckdb.CatalogException as e:
             # minimal processing to make it look like a snowflake exception, message content may differ
             msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
-            if transformed.args.get("set_schema") or transformed.args.get("set_database"):
+            if msg.endswith("already exists!"):
+                # eg: renaming a table to the name of another. Matching the end of the message
+                # keeps a missing object whose name contains "already exists" at 002003.
+                errno, sqlstate = 2002, "42710"
+            elif transformed.args.get("set_schema") or transformed.args.get("set_database"):
                 errno, sqlstate = 2043, "02000"
             else:
                 errno, sqlstate = 2003, "42S02"
