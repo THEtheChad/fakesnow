@@ -701,22 +701,13 @@ def test_cast_in_view(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert message(excinfo.value) == "100078 (22000): String 'abcdef' is too long and would be truncated"
 
 
-# upstream 0.14.2 leaves a column's VARCHAR length under its old name, or replaces it, through ALTER TABLE, see #534,
-# which the column-metadata lifecycle fixes
-_needs_lifecycle = pytest.mark.xfail(
-    reason="ALTER TABLE keeps a column's length with it only with the column-metadata lifecycle", strict=True
-)
-
-
 @pytest.mark.parametrize(
     ("ddl", "table", "column"),
     [
-        pytest.param("alter table example rename column name to renamed", "example", "renamed", marks=_needs_lifecycle),
+        ("alter table example rename column name to renamed", "example", "renamed"),
         ("alter table example rename to renamed", "renamed", "name"),
         ("create table if not exists example (name varchar(10))", "example", "name"),
-        pytest.param(
-            "alter table example add column if not exists name varchar(10)", "example", "name", marks=_needs_lifecycle
-        ),
+        ("alter table example add column if not exists name varchar(10)", "example", "name"),
     ],
 )
 def test_metadata_preserved(cur: snowflake.connector.cursor.SnowflakeCursor, ddl: str, table: str, column: str):
@@ -1037,12 +1028,10 @@ def test_temporary_table_writes(cur: snowflake.connector.cursor.SnowflakeCursor,
 @pytest.mark.parametrize(
     ("ddl", "table", "column"),
     [
-        pytest.param("alter table example rename column name to renamed", "example", "renamed", marks=_needs_lifecycle),
+        ("alter table example rename column name to renamed", "example", "renamed"),
         ("alter table example rename to renamed", "renamed", "name"),
         ("create temporary table if not exists example (name varchar(10))", "example", "name"),
-        pytest.param(
-            "alter table example add column if not exists name varchar(10)", "example", "name", marks=_needs_lifecycle
-        ),
+        ("alter table example add column if not exists name varchar(10)", "example", "name"),
         ("alter table example add column other varchar(2)", "example", "other"),
         ("create or replace temporary table example (name varchar(2))", "example", "name"),
     ],

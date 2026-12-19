@@ -9,6 +9,7 @@ import snowflake.connector.cursor
 import snowflake.connector.errors
 
 from tests.matchers import IsResultMetadata
+from tests.utils import indent
 
 
 def test_show_columns(dcur: snowflake.connector.cursor.SnowflakeCursor):
@@ -134,6 +135,27 @@ def test_show_objects_comment(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("comment on table t_comment is 'updated comment'")
     dcur.execute("show objects like 't_comment'")
     assert dcur.fetchall()[0]["comment"] == "updated comment"
+
+
+@pytest.mark.parametrize(("schema", "name"), [("schema1", "SCHEMA1"), ('"lower_s"', "lower_s")])
+def test_show_columns_in_unqualified_schema(cur: snowflake.connector.cursor.SnowflakeCursor, schema: str, name: str):
+    cur.execute('create schema if not exists "lower_s"')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"show columns in schema {schema}")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1059, "22023")
+    assert (
+        excinfo.value.raw_msg
+        == f"SQL compilation error:\nMust specify the full search path starting from database for {name}"
+    )
+
+
+def test_show_columns_timestamp_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (l timestamp_ltz)")
+
+    cur.execute("show columns in example")
+    assert indent([(r[2], r[3]) for r in cur.fetchall()]) == [
+        ("L", '{\n  "type": "TIMESTAMP_LTZ",\n  "precision": 0,\n  "scale": 9,\n  "nullable": true\n}')
+    ]
 
 
 def test_show_databases(dcur: snowflake.connector.cursor.SnowflakeCursor):

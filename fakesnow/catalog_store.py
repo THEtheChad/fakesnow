@@ -67,6 +67,7 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     column_name VARCHAR NOT NULL,
     character_maximum_length INTEGER,
     character_octet_length INTEGER,
+    data_type VARCHAR,
     PRIMARY KEY (temp_id, column_name)
 );
 
@@ -121,6 +122,7 @@ SELECT
         table_name="r.table_name",
         char_max_length="ext.character_maximum_length",
         char_octet_length="ext.character_octet_length",
+        data_type="ext.data_type",
     )
 }
 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
@@ -188,6 +190,14 @@ class LoadHistoryRecord(NamedTuple):
     first_error_col_name: str | None
     error_count: int
     error_limit: int | None
+
+
+class ColumnMetadata(NamedTuple):
+    """Snowflake column metadata DuckDB doesn't keep: a VARCHAR length, or a declared type DuckDB stores as another."""
+
+    column_name: str
+    character_maximum_length: int | None = None
+    data_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -262,7 +272,7 @@ def _writes_column_metadata(write: Callable[P, None]) -> Callable[P, None]:
 
 
 class TableMetadataStore:
-    """Owns DuckDB metadata tables, overlay views, comments, text lengths, and load history."""
+    """Owns DuckDB metadata tables, overlay views, comments, column metadata, and load history."""
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._duck_conn = duck_conn
@@ -313,27 +323,10 @@ class TableMetadataStore:
         return int(rows[0][0]) if rows else None
 
     def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
-        rows = self._duck_conn.execute(
-            """
-            SELECT 1 FROM duckdb_tables()
-            WHERE NOT temporary
-              AND upper(database_name) = upper(?)
-              AND upper(schema_name) = upper(?)
-              AND table_name = ?
-            UNION ALL
-            SELECT 1 FROM duckdb_views()
-            WHERE NOT temporary
-              AND upper(database_name) = upper(?)
-              AND upper(schema_name) = upper(?)
-              AND view_name = ?
-            LIMIT 1
-            """,
-            [database, schema, table, database, schema, table],
-        ).fetchall()
-        return bool(rows)
+        return self.permanent_relation_kind(database, schema, table) is not None
 
     def permanent_relation_kind(self, database: str, schema: str, table: str) -> RelationKind | None:
-        """Whether a permanent table or view of this name exists, and which, matched as permanent_relation_exists."""
+        """Return whether a permanent table or view of this name exists, and which."""
         rows = self._duck_conn.execute(
             """
             SELECT 'TABLE' FROM duckdb_tables()
@@ -374,7 +367,11 @@ class TableMetadataStore:
             self._text_lengths_writes = _column_metadata_writes
         key = table.temp_id if isinstance(table, TempTable) else table.logical_name
         if (lengths := self._text_lengths.get(key)) is None:
-            lengths = {name: size for name, size in self.read_text_lengths(table) if size < MAX_LENGTH}
+            lengths = {
+                column.column_name: size
+                for column in self.read_column_metadata(table)
+                if (size := column.character_maximum_length) is not None and size < MAX_LENGTH
+            }
             if cache:
                 self._text_lengths[key] = lengths
         return lengths
@@ -617,66 +614,163 @@ class TableMetadataStore:
             self.touch_temp_last_altered(target.temp_id)
 
     @_writes_column_metadata
-    def write_text_lengths(self, target: ResolvedTable, lengths: Sequence[tuple[str, int]]) -> None:
+    def write_column_metadata(self, target: ResolvedTable, columns: Sequence[ColumnMetadata]) -> None:
+        # one row per column, the last for a name written twice, in one statement: inserting a row at a time takes
+        # seconds for a table of a thousand columns
+        latest = list({c.column_name: c for c in columns}.values())
+        if not latest:
+            return
+        names = [c.column_name for c in latest]
+        lengths = [c.character_maximum_length for c in latest]
+        octet_lengths = [_octet_length(c) for c in latest]
+        data_types = [c.data_type for c in latest]
         if isinstance(target, TempTable):
-            self._duck_conn.executemany(
+            self._duck_conn.execute(
                 f"""
                 INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                    (temp_id, column_name, character_maximum_length, character_octet_length)
-                VALUES (?, ?, ?, ?)
+                    (temp_id, column_name, character_maximum_length, character_octet_length, data_type)
+                SELECT ?, unnest(?::VARCHAR[]), unnest(?::INTEGER[]), unnest(?::INTEGER[]), unnest(?::VARCHAR[])
                 ON CONFLICT (temp_id, column_name)
                 DO UPDATE SET
                     character_maximum_length = excluded.character_maximum_length,
-                    character_octet_length = excluded.character_octet_length
+                    character_octet_length = excluded.character_octet_length,
+                    data_type = excluded.data_type
                 """,
-                [
-                    (target.temp_id, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
-                    for col_name, size in lengths
-                ],
+                [target.temp_id, names, lengths, octet_lengths, data_types],
             )
             return
 
-        self._duck_conn.executemany(
+        self._duck_conn.execute(
             """
             INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
                 (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name,
-                 ext_character_maximum_length, ext_character_octet_length)
-            VALUES (?, ?, ?, ?, ?, ?)
+                 ext_character_maximum_length, ext_character_octet_length, ext_data_type)
+            SELECT ?, ?, ?, unnest(?::VARCHAR[]), unnest(?::INTEGER[]), unnest(?::INTEGER[]), unnest(?::VARCHAR[])
             ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
             DO UPDATE SET
                 ext_character_maximum_length = excluded.ext_character_maximum_length,
-                ext_character_octet_length = excluded.ext_character_octet_length
+                ext_character_octet_length = excluded.ext_character_octet_length,
+                ext_data_type = excluded.ext_data_type
             """,
-            [
-                (target.database, target.schema, target.table, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
-                for col_name, size in lengths
-            ],
+            [target.database, target.schema, target.table, names, lengths, octet_lengths, data_types],
         )
 
-    def read_text_lengths(self, src: ResolvedTable) -> list[tuple[str, int]]:
+    def column_types(self, tables: Sequence[str]) -> list[tuple[str, str, str, str, str | None]]:
+        """The declared type of each column of the named tables, in any database or schema.
+
+        A temporary table is named as a query reads it once SessionCatalog has bound it: by its physical
+        name in temp.main, unquoted, so spelled in upper case once Snowflake normalizes it.
+        """
+        rows = self._duck_conn.execute(
+            f"""
+            SELECT database_name, schema_name, table_name, column_name, ext_data_type
+            FROM duckdb_columns()
+            LEFT JOIN _fs_global._fs_information_schema._fs_columns_ext
+              ON database_name = ext_table_catalog AND schema_name = ext_table_schema
+             AND table_name = ext_table_name AND column_name = ext_column_name
+            WHERE database_name != '{TEMP_CATALOG}' AND list_contains(?, table_name)
+            ORDER BY column_index
+            """,
+            [list(tables)],
+        ).fetchall()
+        if self._initialized and (physical_names := [t for t in tables if t.startswith(TEMP_TABLE_PREFIX)]):
+            rows += self._duck_conn.execute(
+                f"""
+                SELECT '{TEMP_CATALOG.upper()}', '{TEMP_SCHEMA.upper()}', upper(c.table_name), c.column_name,
+                       ext.data_type
+                FROM duckdb_columns() c
+                JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
+                  ON c.database_name = '{TEMP_CATALOG}' AND r.physical_name = c.table_name
+                LEFT JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} ext
+                  ON ext.temp_id = r.temp_id AND ext.column_name = c.column_name
+                WHERE list_contains(?, c.table_name)
+                ORDER BY c.column_index
+                """,
+                [physical_names],
+            ).fetchall()
+        return rows
+
+    def column_exists(self, target: ResolvedTable, column: str) -> bool:
+        database, schema, table = (
+            (TEMP_CATALOG, TEMP_SCHEMA, target.physical_name) if isinstance(target, TempTable) else target.logical_name
+        )
+        rows = self._duck_conn.execute(
+            """
+            SELECT 1 FROM duckdb_columns()
+            WHERE upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+              AND table_name = ?
+              AND column_name = ?
+            LIMIT 1
+            """,
+            [database, schema, table, column],
+        ).fetchall()
+        return bool(rows)
+
+    @_writes_column_metadata
+    def delete_column_metadata(self, target: ResolvedTable, column: str) -> None:
+        if isinstance(target, TempTable):
+            self._duck_conn.execute(
+                f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} "
+                "WHERE temp_id = ? AND column_name = ?",
+                [target.temp_id, column],
+            )
+            return
+
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_columns_ext
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ? AND ext_column_name = ?
+            """,
+            [target.database, target.schema, target.table, column],
+        )
+
+    @_writes_column_metadata
+    def rename_column_metadata(self, target: ResolvedTable, old: str, new: str) -> None:
+        self.delete_column_metadata(target, new)
+        if isinstance(target, TempTable):
+            self._duck_conn.execute(
+                f"""
+                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                SET column_name = ?
+                WHERE temp_id = ? AND column_name = ?
+                """,
+                [new, target.temp_id, old],
+            )
+            return
+
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_columns_ext
+            SET ext_column_name = ?
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ? AND ext_column_name = ?
+            """,
+            [new, target.database, target.schema, target.table, old],
+        )
+
+    def read_column_metadata(self, src: ResolvedTable) -> list[ColumnMetadata]:
         if isinstance(src, TempTable):
             if not self._initialized:
                 return []
             rows = self._duck_conn.execute(
                 f"""
-                SELECT column_name, character_maximum_length
+                SELECT column_name, character_maximum_length, data_type
                 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                WHERE temp_id = ? AND character_maximum_length IS NOT NULL
+                WHERE temp_id = ?
                 """,
                 [src.temp_id],
             ).fetchall()
         else:
             rows = self._duck_conn.execute(
                 """
-                SELECT ext_column_name, ext_character_maximum_length
+                SELECT ext_column_name, ext_character_maximum_length, ext_data_type
                 FROM _fs_global._fs_information_schema._fs_columns_ext
                 WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-                  AND ext_character_maximum_length IS NOT NULL
                 """,
                 [src.database, src.schema, src.table],
             ).fetchall()
 
-        return [(str(col), int(size)) for col, size in rows]
+        return [ColumnMetadata(*row) for row in rows]
 
     def prune_orphaned_temps(self) -> None:
         """Drop physical temp tables whose owning schema was dropped or replaced."""
@@ -702,3 +796,9 @@ class TableMetadataStore:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
             pass
+
+
+def _octet_length(column: ColumnMetadata) -> int | None:
+    if column.character_maximum_length is None:
+        return None
+    return min(column.character_maximum_length * 4, MAX_VARCHAR_OCTET_LENGTH)

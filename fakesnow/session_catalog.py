@@ -21,6 +21,7 @@ from fakesnow.catalog_store import (
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
     TEMP_TABLE_PREFIX,
+    ColumnMetadata,
     DeclaredConstraint,
     LoadHistoryRecord,
     LogicalName,
@@ -31,8 +32,8 @@ from fakesnow.catalog_store import (
     TempTable,
 )
 from fakesnow.expr import decode_ident
-from fakesnow.transforms import text_length
-from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
+from fakesnow.transforms import show, text_length
+from fakesnow.transforms.transforms import SNOWFLAKE_TYPE, SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
     "BoundStatement",
@@ -95,9 +96,11 @@ class _PendingTableComment:
 
 
 @dataclass(frozen=True)
-class _PendingTextLengths:
+class _PendingColumnMetadata:
     target: ResolvedTable
-    lengths: list[tuple[str, int]]
+    columns: list[ColumnMetadata]
+    dropped: list[str] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -108,7 +111,7 @@ class _PendingEffects:
     rename_perm: _PendingRenamePerm | None = None
     altered_temp: TempTable | None = None
     table_comment: _PendingTableComment | None = None
-    text_lengths: _PendingTextLengths | None = None
+    column_metadata: _PendingColumnMetadata | None = None
     post_commit: list[Callable[[], None]] = field(default_factory=list)
 
 
@@ -121,8 +124,8 @@ class SessionCatalog:
     DROP, TRUNCATE, COMMENT ON TABLE) targets only $current.
 
     DuckDB stores session temporary tables in a single flat temp.main namespace and does
-    not persist Snowflake-only metadata (VARCHAR(N) lengths or load history). SessionCatalog
-    owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
+    not persist Snowflake-only metadata (VARCHAR(N) lengths, ARRAY/OBJECT/TIMESTAMP_LTZ types or load history).
+    SessionCatalog owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
       - Table comments: DuckDB native COMMENT ON TABLE for both permanent and temporary tables.
       - Temporary tables: temp.main overlay tables/views keyed by temp_id, cleaned up
         automatically when the connection closes.
@@ -175,6 +178,10 @@ class SessionCatalog:
     def column_defaults(self, target: ResolvedTable) -> list[tuple[str, str | None]]:
         """A resolved table's columns in order, exactly as stored, each with its DEFAULT as DuckDB SQL."""
         return self._store.column_defaults(target)
+
+    def column_types(self, tables: Sequence[str]) -> list[tuple[str, str, str, str, str | None]]:
+        """Return (database, schema, table, column, declared type) for the named tables a bound statement reads."""
+        return self._store.column_types(tables)
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
@@ -282,7 +289,7 @@ class SessionCatalog:
                     kind="VIEW" if create_kind == "VIEW" else "TABLE",
                 )
             elif create_kind == "VIEW":
-                self._prepare_create_view(expression, skip_ids)
+                self._prepare_create_view(expression, current_database, current_schema, effects, skip_ids)
         elif isinstance(expression, exp.Comment) and str(expression.args.get("kind") or "").upper() == "TABLE":
             replaced_expr, resolved_target = self._prepare_comment_on_table(
                 expression, current_database, current_schema, live, effects
@@ -302,7 +309,10 @@ class SessionCatalog:
                 effects,
                 skip_ids,
             )
-        elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
+        elif isinstance(expression, exp.Alter) and (
+            (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
+            or (alter_kind == "VIEW" and _is_rename(expression))
+        ):
             replaced_expr, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
             )
@@ -315,6 +325,10 @@ class SessionCatalog:
             "VIEW",
         ):
             resolved_target = self._prepare_describe(expression, current_database, current_schema, live, skip_ids)
+        elif isinstance(expression, exp.Select) and isinstance(
+            shown := expression.args.get("show_columns_table"), exp.Table
+        ):
+            self._prepare_show_columns_table(expression, shown, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Copy):
             resolved_target = self._prepare_copy(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Insert):
@@ -328,7 +342,10 @@ class SessionCatalog:
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self._store.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
-            self._rewrite_references(bound_expr, current_database, current_schema, live, skip_ids)
+            # DESCRIBE <query>, eg: from cursor.describe(), reads the query's sources without running it
+            described = bound_expr.this if isinstance(bound_expr, exp.Describe) else None
+            root = described if isinstance(described, exp.Query) else bound_expr
+            self._rewrite_references(root, current_database, current_schema, live, skip_ids)
         return make_bound(bound_expr, resolved_target)
 
     def describe_sql(
@@ -371,7 +388,7 @@ class SessionCatalog:
 
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
         comment = _pop_create_comment(expression)
-        text_lengths = _extract_text_lengths(expression)
+        column_metadata = _extract_column_metadata(expression)
         # Snowflake enforces constraints on hybrid tables but only records them on standard tables, so
         # both kinds are recorded and only the standard ones are taken away from duckdb.
         constraints = _extract_constraints(expression, strip=not expression.find(exp.HybridProperty))
@@ -442,19 +459,20 @@ class SessionCatalog:
                 # DuckDB treats CREATE TABLE IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
                 return resolved
 
+        _check_select_columns_named(expression)
         if kind == "TABLE":
             # what the statement declares, eg: a cast, takes precedence over a source column's length
-            declared = {name for name, _ in text_lengths}
-            text_lengths = [
+            declared = {column.column_name for column in column_metadata}
+            column_metadata = [
                 *(
-                    length
-                    for length in self._source_text_lengths(expression, current_database, current_schema, live)
-                    if length[0] not in declared
+                    column
+                    for column in self._source_text_lengths(expression, current_database, current_schema, live)
+                    if column.column_name not in declared
                 ),
-                *text_lengths,
+                *column_metadata,
             ]
 
-        # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths.
+        # Capture LIKE source before rewriting references so we can propagate its column metadata.
         like_source = (
             self._resolve_table(like_prop.this, current_database, current_schema, live)
             if (like_prop := expression.find(exp.LikeProperty)) and isinstance(like_prop.this, exp.Table)
@@ -470,8 +488,8 @@ class SessionCatalog:
             effects.post_commit.append(partial(self._store.write_constraints, resolved, constraints))
         if comment is not None:
             effects.table_comment = _PendingTableComment(target=resolved, comment=comment)
-        if text_lengths:
-            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+        if column_metadata:
+            effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
         return resolved
 
     def _source_text_lengths(
@@ -480,7 +498,7 @@ class SessionCatalog:
         current_database: str | None,
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
-    ) -> list[tuple[str, int]]:
+    ) -> list[ColumnMetadata]:
         """The lengths a CTAS's bare columns, or a CLONE's, keep from the one table they're selected from.
 
         Only a single plain SELECT from one stored table, with nothing that could rename, add or hide a column, is
@@ -509,19 +527,23 @@ class SessionCatalog:
                 return []
         elif source is None or self._store.permanent_relation_kind(*source.logical_name) != "TABLE":
             return []
-        lengths = dict(self._store.read_text_lengths(source))
+        lengths = {
+            column.column_name: column.character_maximum_length
+            for column in self._store.read_column_metadata(source)
+            if column.character_maximum_length is not None
+        }
         if not lengths:
             return []
 
         names = {table.name, table.alias_or_name}
         aliases = [item.alias for item in query.expressions if isinstance(item, exp.Alias)]
-        columns: list[tuple[str, int]] = []
+        columns: list[ColumnMetadata] = []
         for item in query.expressions:
             if isinstance(item, exp.Star):
                 if any(item.args.values()):
                     # EXCLUDE, ILIKE, REPLACE, RENAME or anything else changes which columns it gives, and how
                     return []
-                columns += list(lengths.items())
+                columns += [ColumnMetadata(name, character_maximum_length=size) for name, size in lengths.items()]
                 continue
             column = item.unalias()
             if not (
@@ -535,13 +557,34 @@ class SessionCatalog:
             if not column.table and any(alias.upper() == column.name.upper() for alias in aliases):
                 # it might read another select item's alias
                 continue
-            columns.append((item.alias_or_name, size))
+            columns.append(ColumnMetadata(item.alias_or_name, character_maximum_length=size))
         return columns
 
-    def _prepare_create_view(self, expression: exp.Create, skip_ids: set[int]) -> None:
+    def _prepare_create_view(
+        self,
+        expression: exp.Create,
+        current_database: str | None,
+        current_schema: str | None,
+        effects: _PendingEffects,
+        skip_ids: set[int],
+    ) -> None:
         _pop_create_comment(expression)
-        if target := _extract_target_table(expression.this):
-            skip_ids.add(id(target))
+        target = _extract_target_table(expression.this)
+        if target is None:
+            return
+        skip_ids.add(id(target))
+
+        logical_name = _extract_logical_name(target, current_database, current_schema)
+        if logical_name is None:
+            return
+        view = PermanentTable(*logical_name)
+        if expression.args.get("exists") and self._store.permanent_relation_exists(*logical_name):
+            # CREATE VIEW IF NOT EXISTS <existing> is a no-op; preserve existing metadata.
+            return
+        _check_select_columns_named(expression)
+        effects.create_table = _PendingCreateTable(target=view)
+        if column_metadata := _extract_column_metadata(expression):
+            effects.column_metadata = _PendingColumnMetadata(target=view, columns=column_metadata)
 
     def _prepare_comment_on_table(
         self,
@@ -638,9 +681,6 @@ class SessionCatalog:
                         sqlstate="02000",
                     )
                 _rewrite_to_temp(table, resolved.physical_name, alias=None)
-            elif drop_kind == "VIEW":
-                # a permanent view is dropped by DuckDB as it is, and a table of that name is not touched
-                continue
             effects.drops.append(resolved)
             if first_target is None:
                 first_target = resolved
@@ -680,6 +720,32 @@ class SessionCatalog:
         if resolved is None:
             return None, None
 
+        alter_kind: RelationKind = "VIEW" if str(expression.args.get("kind") or "").upper() == "VIEW" else "TABLE"
+        # Snowflake checks the kind of the object the name resolves to, a temporary one first.
+        found_kind = (
+            resolved.kind
+            if isinstance(resolved, TempTable)
+            else self._store.permanent_relation_kind(*resolved.logical_name)
+        )
+        if found_kind is not None and found_kind != alter_kind:
+            if alter_kind == "VIEW":
+                # ALTER VIEW only gets here to RENAME, which Snowflake rejects on a table this way.
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nEmpty SQL statement.",
+                    errno=900,
+                    sqlstate="42601",
+                )
+            if not _is_rename(expression):
+                # ALTER TABLE renames a view, but changes nothing else of one.
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=(
+                        "SQL compilation error: "
+                        f"Object found is of type '{found_kind}', not specified type '{alter_kind}'."
+                    ),
+                    errno=2203,
+                    sqlstate="02000",
+                )
+
         self._prepare_alter_constraints(expression, resolved, effects)
         actions = expression.args.get("actions") or []
         if not actions:
@@ -694,12 +760,12 @@ class SessionCatalog:
             ):
                 # DuckDB's ALTER TABLE RENAME keeps permanent tables in the same database and schema.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
-                if new_target.logical_name != resolved.logical_name:
+                # ALTER ... IF EXISTS on a missing table or view renames nothing, so moves no metadata.
+                if new_target.logical_name != resolved.logical_name and found_kind is not None:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
                 return None, new_target
 
-            if text_lengths := _extract_text_lengths(expression):
-                effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+            self._prepare_alter_columns(expression, resolved, effects)
             return None, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
@@ -740,8 +806,7 @@ class SessionCatalog:
 
         _rewrite_to_temp(target, resolved.physical_name, alias=None)
         effects.altered_temp = resolved
-        if text_lengths := _extract_text_lengths(expression):
-            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+        self._prepare_alter_columns(expression, resolved, effects)
         return None, resolved
 
     def _prepare_alter_constraints(
@@ -778,6 +843,39 @@ class SessionCatalog:
             kept.append(action)
 
         expression.set("actions", kept)
+
+    def _prepare_alter_columns(self, expression: exp.Alter, target: ResolvedTable, effects: _PendingEffects) -> None:
+        """Capture the column metadata an ALTER TABLE adds, changes, drops or renames."""
+        actions = expression.args.get("actions") or []
+        # ADD COLUMN IF NOT EXISTS leaves an existing column, and its metadata, as it is.
+        kept = {
+            action.name
+            for action in actions
+            if isinstance(action, exp.ColumnDef)
+            and action.args.get("exists")
+            and self._store.column_exists(target, action.name)
+        }
+        columns = [column for column in _extract_column_metadata(expression) if column.column_name not in kept]
+        dropped = [
+            column.name
+            for action in actions
+            if isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN"
+            for column in action.args.get("tables") or []
+        ]
+        renamed = [
+            (action.this.name, action.args["to"].name) for action in actions if isinstance(action, exp.RenameColumn)
+        ]
+        # SET DATA TYPE to a type without metadata drops what the column's old type had.
+        retyped = {column.column_name for column in columns}
+        dropped += [
+            action.name
+            for action in actions
+            if isinstance(action, exp.AlterColumn) and action.args.get("dtype") and action.name not in retyped
+        ]
+        if columns or dropped or renamed:
+            effects.column_metadata = _PendingColumnMetadata(
+                target=target, columns=columns, dropped=dropped, renamed=renamed
+            )
 
     def _prepare_truncate(
         self,
@@ -818,6 +916,29 @@ class SessionCatalog:
         if resolved is not None:
             _rewrite_table_ref(table, resolved)
         return resolved
+
+    def _prepare_show_columns_table(
+        self,
+        expression: exp.Select,
+        shown: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+        skip_ids: set[int],
+    ) -> None:
+        """SHOW COLUMNS IN TABLE lists the one table its name resolves to, temporary before permanent."""
+        source = next((t for t in expression.find_all(exp.Table) if _ident_name(t.this) == "_FS_SHOW_COLUMNS"), None)
+        if source is None:
+            return
+        skip_ids.add(id(source))
+        resolved = self._resolve_table(shown, current_database, current_schema, live, allow_public_fallback=False)
+        if not isinstance(resolved, TempTable):
+            return
+        query = sqlglot.parse_one(_show_columns_sql(permanent=False), read="duckdb")
+        skip_ids.update(id(table) for table in query.find_all(exp.Table))
+        source.replace(
+            exp.Subquery(this=query, alias=exp.TableAlias(this=exp.Identifier(this="_FS_SHOW_COLUMNS", quoted=False)))
+        )
 
     def _prepare_copy(
         self,
@@ -928,7 +1049,7 @@ class SessionCatalog:
 
     def _overlay_info_schema_table(self, table: exp.Table, current_database: str | None) -> None:
         name = _ident_name(table.this)
-        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY"}
+        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY", "_FS_SHOW_COLUMNS"}
         catalog = _ident_name(table.args.get("catalog")) or current_database
         if not catalog:
             return
@@ -937,7 +1058,10 @@ class SessionCatalog:
         perm_ref = table.copy()
         perm_ref.set("alias", None)
         catalog_lit = exp.Literal.string(decode_ident(catalog)).sql(dialect="duckdb")
-        if name == "_FS_LOAD_HISTORY":
+        if name == "_FS_SHOW_COLUMNS":
+            # SHOW COLUMNS reads every database's columns and filters them itself.
+            union_sql = _show_columns_sql(permanent=True)
+        elif name == "_FS_LOAD_HISTORY":
             union_sql = (
                 f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
                 f"UNION ALL "
@@ -965,13 +1089,13 @@ class SessionCatalog:
         """Apply catalog and metadata updates after DuckDB execution succeeds."""
         if effects.create_table is not None:
             pending = effects.create_table
-            like_lengths = self._store.read_text_lengths(pending.like_source) if pending.like_source is not None else []
+            like_columns = self._store.read_column_metadata(pending.like_source) if pending.like_source else []
             if isinstance(pending.target, TempTable):
                 self._store.register_temp_table(pending.target, replaced=pending.replaced_temp)
             else:
                 self._store.reset_permanent_table(pending.target)
-            if like_lengths:
-                self._store.write_text_lengths(pending.target, like_lengths)
+            if like_columns:
+                self._store.write_column_metadata(pending.target, like_columns)
 
         for dropped in effects.drops:
             if isinstance(dropped, TempTable):
@@ -997,14 +1121,24 @@ class SessionCatalog:
                 touch_last_altered=effects.table_comment.touch_last_altered,
             )
 
-        if effects.text_lengths is not None:
-            self._store.write_text_lengths(effects.text_lengths.target, effects.text_lengths.lengths)
+        if (pending_columns := effects.column_metadata) is not None:
+            for column in pending_columns.dropped:
+                self._store.delete_column_metadata(pending_columns.target, column)
+            for old, new in pending_columns.renamed:
+                self._store.rename_column_metadata(pending_columns.target, old, new)
+            if pending_columns.columns:
+                self._store.write_column_metadata(pending_columns.target, pending_columns.columns)
 
         for op in effects.post_commit:
             op()
 
         if self._store.initialized and not in_transaction:
             self._store.prune_orphaned_temps()
+
+
+def _is_rename(expression: exp.Alter) -> bool:
+    actions = expression.args.get("actions") or []
+    return len(actions) == 1 and isinstance(actions[0], exp.AlterRename)
 
 
 def _ident_name(identifier: Expr | None) -> str | None:
@@ -1050,32 +1184,64 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
     return comment
 
 
-def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str, int]]:
-    """Extract (column_name, character_maximum_length) pairs for VARCHAR/TEXT columns."""
+def _check_select_columns_named(expression: exp.Create) -> None:
+    """Reject a CTAS or view selecting an expression without a name for its column, as Snowflake does.
+
+    Snowflake names a column after its alias or the column it selects, or takes its name from a column list. A
+    UNION is the exception: its columns are named after its first query's expressions.
+    """
+    if isinstance(expression.this, exp.Schema) and expression.this.expressions:
+        return
+    query = expression.expression
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return
+    for projection in query.expressions:
+        inner = projection
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if not isinstance(projection, exp.Alias) and not isinstance(
+            inner, (exp.Column, exp.DynamicIdentifier, exp.Star, exp.Parameter)
+        ):
+            raise snowflake.connector.errors.ProgrammingError(
+                msg="SQL compilation error:\nMissing column specification",
+                errno=2022,
+                sqlstate="42601",
+            )
+
+
+def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnMetadata]:
+    """Extract the VARCHAR/TEXT lengths and declared semi-structured and timestamp types of a statement's columns."""
+    # an explicit column list, eg: CREATE VIEW v (a, b) AS ..., names the query's columns by position
+    listed: list[str] = []
     # whether a query column's type is its select item's: a set operation's is all its queries' items' together
     single_query = True
     if isinstance(expression, exp.Create):
-        if isinstance(expression.this, exp.Schema):
-            expressions = expression.this.expressions
-        elif isinstance(expression.expression, Expr) and (select := expression.expression.find(exp.Select)):
+        schema = expression.this if isinstance(expression.this, exp.Schema) else None
+        query = expression.expression
+        # a column list's entries are ColumnDefs too when they have a COMMENT, but have no type
+        if schema and any(isinstance(e, exp.ColumnDef) and e.args.get("kind") for e in schema.expressions):
+            expressions = schema.expressions
+        elif isinstance(query, Expr) and (select := query.find(exp.Select)):
             expressions = select.expressions
-            query = expression.expression
             single_query = isinstance(query.unnest() if isinstance(query, exp.Subquery) else query, exp.Select)
+            listed = [e.name for e in schema.expressions] if schema else []
+            if listed and (len(listed) != len(expressions) or any(e.is_star for e in expressions)):
+                expressions = []
         else:
             expressions = []
     else:
         expressions = expression.args.get("actions") or []
 
     text_types = text_length.TEXT_TYPES
-    text_lengths: list[tuple[str, int]] = []
-    for e in expressions:
-        if isinstance(e, exp.ColumnDef):
-            dts = [e.kind] if isinstance(e.kind, exp.DataType) and e.kind.this in text_types else []
-        elif isinstance(e, exp.AlterColumn):
-            dtype = e.args.get("dtype")
-            dts = [dtype] if isinstance(dtype, exp.DataType) and dtype.this in text_types else []
+    columns: list[ColumnMetadata] = []
+    for i, e in enumerate(expressions):
+        if isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
+            declared = e.args.get("kind" if isinstance(e, exp.ColumnDef) else "dtype")
+            dts = [declared] if isinstance(declared, exp.DataType) and declared.this in text_types else []
         else:
-            # a CTAS column has the type it's cast to
+            # a CTAS or view column has the type it's cast to
             col = e.unalias()
             while isinstance(col, exp.Paren):
                 col = col.this
@@ -1093,17 +1259,62 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
             else:
                 dts = []
 
-        if not dts:
+        data_type = _declared_type(declared) if isinstance(declared, exp.DataType) else None
+        if not (dts or data_type):
             continue
 
-        col_name = e.alias if isinstance(e, exp.Alias) else e.name
+        if listed:
+            col_name = listed[i]
+        elif isinstance(e, exp.Alias):
+            col_name = e.alias
+        elif isinstance(e, (exp.ColumnDef, exp.AlterColumn, exp.Column)):
+            col_name = e.name
+        else:
+            # Snowflake and DuckDB each name an unaliased expression, which a UNION may select, after its SQL
+            continue
         if not col_name:
             continue
 
-        size = text_length.declared_length(dts[0]) or text_length.MAX_LENGTH
-        text_lengths.append((col_name, size))
+        if data_type:
+            columns.append(ColumnMetadata(col_name, data_type=data_type))
+            continue
 
-    return text_lengths
+        size = text_length.declared_length(dts[0]) or text_length.MAX_LENGTH
+        columns.append(ColumnMetadata(col_name, character_maximum_length=size))
+
+    return columns
+
+
+def _declared_type(data_type: exp.DataType) -> str | None:
+    """The snowflake type a column was declared with, where DuckDB stores it as a type it shares with another."""
+    if data_type.this == exp.DataType.Type.TIMESTAMPLTZ:
+        return "TIMESTAMP_LTZ"
+    if data_type.this == exp.DataType.Type.TIMESTAMPTZ:
+        return "TIMESTAMP_TZ"
+    return data_type.meta.get(SNOWFLAKE_TYPE)
+
+
+_SHOW_COLUMNS_PERMANENT_SOURCE = "_fs_global._fs_information_schema._fs_columns"
+_SHOW_COLUMNS_TEMPORARY_SOURCE = f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}"
+
+
+def _show_columns_sql(*, permanent: bool) -> str:
+    """SHOW COLUMNS over the INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is.
+
+    It lists the session's temporary tables and, if permanent, the permanent tables none of them shadows: unlike
+    INFORMATION_SCHEMA.COLUMNS, SHOW COLUMNS never lists a permanent table a temporary one shadows.
+    """
+    sources = f"SELECT * FROM {_SHOW_COLUMNS_TEMPORARY_SOURCE}"
+    if permanent:
+        sources += (
+            f" UNION ALL SELECT * FROM {_SHOW_COLUMNS_PERMANENT_SOURCE} AS p WHERE NOT EXISTS ("
+            f"SELECT 1 FROM {_SHOW_COLUMNS_TEMPORARY_SOURCE} AS t WHERE t.table_catalog = p.table_catalog "
+            "AND t.table_schema = p.table_schema AND t.table_name = p.table_name)"
+        )
+    return (
+        f"SELECT {show.show_columns_projection_sql()} FROM ({show.show_columns_source_sql(sources)}) AS columns "
+        "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
+    )
 
 
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:
@@ -1111,6 +1322,7 @@ def _is_info_schema_overlay_target(table: exp.Table) -> bool:
         "_FS_TABLES",
         "_FS_COLUMNS",
         "_FS_LOAD_HISTORY",
+        "_FS_SHOW_COLUMNS",
     }
 
 

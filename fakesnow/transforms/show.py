@@ -26,10 +26,9 @@ def fs_global_creation_sql() -> str:
 
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-columns
-SQL_CREATE_VIEW_SHOW_COLUMNS = """
-create view if not exists _fs_global._fs_information_schema._fs_show_columns as
-SELECT
-    table_name as "table_name",
+def show_columns_projection_sql() -> str:
+    """Shared SHOW COLUMNS SELECT projection over an INFORMATION_SCHEMA.COLUMNS view, for permanent and temp views."""
+    return """    table_name as "table_name",
     table_schema as "schema_name",
     column_name as "column_name",
     CASE
@@ -39,7 +38,7 @@ SELECT
         WHEN data_type = 'TEXT' THEN
             '{"type":"TEXT","length":' || coalesce(character_maximum_length,16777216) || ',"byteLength":' ||
             coalesce(character_octet_length, 67108864) || ',"nullable":' || nullable || ',"fixed":false}'
-        WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_TZ','TIME') THEN
+        WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_TZ','TIMESTAMP_LTZ','TIME') THEN
             '{"type":"' || data_type || '","precision":0,"scale":9,"nullable":' || nullable || '}'
         WHEN data_type = 'FLOAT' THEN '{"type":"REAL","nullable":' || nullable || '}'
         WHEN data_type = 'BINARY' THEN
@@ -53,11 +52,19 @@ SELECT
     COALESCE(comment, '') as "comment",
     table_catalog as "database_name",
     '' as "autoincrement",
-    NULL as "schema_evolution_record"
-FROM (
-    SELECT *, CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable
-    FROM _fs_global._fs_information_schema._fs_columns
-)
+    NULL as "schema_evolution_record\""""
+
+
+def show_columns_source_sql(columns: str) -> str:
+    """An INFORMATION_SCHEMA.COLUMNS query with the nullable flag show_columns_projection_sql's data_type reports."""
+    return f"SELECT *, CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable FROM ({columns})"
+
+
+SQL_CREATE_VIEW_SHOW_COLUMNS = f"""
+create view if not exists _fs_global._fs_information_schema._fs_show_columns as
+SELECT
+{show_columns_projection_sql()}
+FROM ({show_columns_source_sql("SELECT * FROM _fs_global._fs_information_schema._fs_columns")})
 ORDER BY table_catalog, table_schema, table_name, ordinal_position
 """
 
@@ -78,7 +85,17 @@ def show_columns(expression: Expr, current_database: str | None, current_schema:
         schema = None
         table = None
     elif scope_kind == "SCHEMA" and table:
-        catalog = table.db or current_database
+        if not table.db:
+            # unlike SHOW TABLES, SHOW COLUMNS doesn't look for the schema in the current database
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=(
+                    "SQL compilation error:\nMust specify the full search path starting from database for "
+                    f"{decode_ident(table.name)}"
+                ),
+                errno=1059,
+                sqlstate="22023",
+            )
+        catalog = table.db
         schema = table.name
         table = None
     elif scope_kind in ("TABLE", "VIEW") and table:
@@ -113,7 +130,11 @@ def show_columns(expression: Expr, current_database: str | None, current_schema:
     WHERE {where_clause}
     """
 
-    return sqlglot.parse_one(query, read="duckdb")
+    show = sqlglot.parse_one(query, read="duckdb")
+    if table and scope_kind in ("TABLE", "VIEW"):
+        # the session catalog resolves the named table, which a temporary table shadows
+        show.args["show_columns_table"] = expression.find(exp.Table)
+    return show
 
 
 SQL_CREATE_VIEW_SHOW_DATABASES = f"""
