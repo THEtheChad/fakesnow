@@ -109,12 +109,15 @@ def copy_into(
         text_fields = tuple(i for i, name in enumerate(names) if fold_ascii(name) in lengths)
         # the fields the INSERT reads by name, or those up to the last read as text
         named_fields = len(listed) or max(text_fields, default=-1) + 1
-        if all(_csv_width(duck_conn, cparams.file_format, url) >= named_fields for url in urls):
+        # only the files that load, as one loaded before is skipped without being read
+        loading = [url for url in urls if cparams.force or not catalog.has_loaded_file(target, url)]
+        widths = [_csv_width(duck_conn, cparams.file_format, url) for url in loading]
+        if all(width is not None and width >= named_fields for width in widths):
             file_format = dataclasses.replace(cparams.file_format, named_fields=named_fields, text_fields=text_fields)
             cparams = dataclasses.replace(cparams, file_format=file_format)
         else:
-            # a file has fewer fields than that, which DuckDB can't read by those names: it's read as upstream
-            # reads it, unchecked, and fails or loads as it does there
+            # a file has fewer fields than that, which DuckDB can't read by those names, or couldn't be read: it's
+            # read as upstream reads it, unchecked, and fails or loads as it does there
             lengths = {}
 
     inserts = _inserts(expr, cparams, urls, parquet_info)
@@ -597,11 +600,18 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
     return expr
 
 
-def _csv_width(duck_conn: DuckDBPyConnection, file_format: ReadCSV, url: str) -> int:
-    """The number of fields DuckDB finds in a CSV file, as it reads it without names: an error reading it is the one
-    reading it to load it raises."""
+def _csv_width(duck_conn: DuckDBPyConnection, file_format: ReadCSV, url: str) -> int | None:
+    """The number of fields DuckDB finds in a CSV file, as it reads it without names, None when it can't read it.
+
+    It's read on a connection of its own, so an error, which aborts a DuckDB transaction, never aborts the load's.
+    """
     read = exp.select("*").from_(file_format.read_expression(url)).sql(dialect="duckdb")
-    return len(duck_conn.execute(f"DESCRIBE {read}").fetchall())
+    try:
+        with duck_conn.cursor() as side:
+            return len(side.execute(f"DESCRIBE {read}").fetchall())
+    except Exception:
+        # the load reads it as upstream does, and fails as it does there
+        return None
 
 
 def handle_csv(options: dict[str, Any]) -> ReadCSV:

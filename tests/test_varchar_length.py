@@ -2034,17 +2034,20 @@ NOT_CHECKED_IN_A_TRANSACTION = pytest.mark.xfail(
 
 @NOT_CHECKED_IN_A_TRANSACTION
 @pytest.mark.parametrize(
-    "statement",
+    ("rows", "statement"),
     [
-        "update t set v = (select v from src)",
-        "merge into t using src on t.v = src.v when not matched then insert (v) values (src.v)",
-        "insert into t select v from src",
-        "copy into t from @varchar_length_tx/long.csv file_format=(type=csv)",
+        # an UPDATE of no rows writes nothing, so fails nothing
+        (["ok"], "update t set v = (select v from src)"),
+        ([], "merge into t using src on t.v = src.v when not matched then insert (v) values (src.v)"),
+        ([], "insert into t select v from src"),
+        ([], "copy into t from @varchar_length_tx/long.csv file_format=(type=csv)"),
     ],
 )
-def test_not_checked_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeCursor, statement: str):
+def test_not_checked_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeCursor, rows: list[str], statement: str):
     cur.execute("create table keepme (i int)")
     cur.execute("create table t (v varchar(2))")
+    for row in rows:
+        cur.execute(f"insert into t values ('{row}')")
     cur.execute("create table src (v varchar(10))")
     cur.execute("insert into src values ('abc')")
     cur.execute("create stage varchar_length_tx")
@@ -2139,19 +2142,33 @@ def test_copy_into_csv_escape(cur: snowflake.connector.cursor.SnowflakeCursor):
         ("concat('a'::varchar(1), 'b'::varchar(2), 'c'::varchar(3))", "VARCHAR(6)", "abcdefg"),
         ("'ab'::varchar(2) || 'xyz'", "VARCHAR(5)", "abcdef"),
         ("('ab'::varchar(2) || 'cd'::varchar(3)) || 'e'::varchar(1)", "VARCHAR(6)", "abcdefg"),
+        # a literal is at least one long, and counted in characters
+        ("'a'::varchar(1) || ''", "VARCHAR(2)", "abc"),
+        ("concat('a'::varchar(1), '')", "VARCHAR(2)", "abc"),
+        ("concat('a'::varchar(1), '', '')", "VARCHAR(3)", "abcd"),
+        ("'' || 'a'::varchar(2) || ''", "VARCHAR(4)", "abcde"),
+        ("concat('a'::varchar(1), 'xyz')", "VARCHAR(4)", "abcde"),
+        ("concat('a'::varchar(1), 'é🎈')", "VARCHAR(3)", "abcd"),
+        ("concat('a'::varchar(1) || 'bc', 'd'::char(2))", "VARCHAR(5)", "abcdef"),
+        ("'a'::varchar(1) || null::varchar(3)", "VARCHAR(4)", "abcde"),
+        ("concat('a'::varchar(10000000), 'b'::varchar(6777215))", "VARCHAR(16777215)", None),
+        # as long as the default or longer is the default, which isn't checked
+        ("concat('a'::varchar(10000000), 'b'::varchar(6777216))", "VARCHAR(16777216)", None),
     ],
 )
 def test_create_table_as_concatenation(
-    cur: snowflake.connector.cursor.SnowflakeCursor, expression: str, described: str, too_long: str
+    cur: snowflake.connector.cursor.SnowflakeCursor, expression: str, described: str, too_long: str | None
 ):
     # a concatenation is as long as its parts together
     cur.execute(f"create table example as select {expression} as v")
     cur.execute("describe table example")
     assert [row[:2] for row in cur.fetchall()] == [("V", described)]
 
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(f"insert into example values ('{too_long}')")
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (100078, "22000")
+    if too_long:
+        cur.execute(f"insert into example values ('{too_long[:-1]}')")
+        with pytest.raises(ProgrammingError) as excinfo:
+            cur.execute(f"insert into example values ('{too_long}')")
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (100078, "22000")
 
 
 def test_longer_than_the_default_length(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -2162,7 +2179,7 @@ def test_longer_than_the_default_length(cur: snowflake.connector.cursor.Snowflak
     assert [row[:2] for row in cur.fetchall()] == [("V", "VARCHAR(16777217)")]
 
 
-@pytest.mark.parametrize("select", ["*", "v, a as b, t, o"])
+@pytest.mark.parametrize("select", ["*", "v, a as b, t, o", "src.*", "v as v, a as a, t as t, o as o"])
 def test_create_table_as_keeps_declared_types(cur: snowflake.connector.cursor.SnowflakeCursor, select: str):
     cur.execute("create table src (v varchar(1), a array, t timestamp_ltz, o object)")
     cur.execute(f"create table example as select {select} from src")
@@ -2237,3 +2254,23 @@ def test_alter_table_if_exists_of_a_missing_table_records_nothing(cur: snowflake
         "select count(*) from _fs_global._fs_information_schema._fs_columns_ext where ext_table_name = 'NEVER_EXISTS'"
     )
     assert cur.fetchall() == [(0,)]
+
+
+@pytest.mark.xfail(
+    raises=AssertionError,
+    reason="with several chunks, ON_ERROR = SKIP_FILE settles each file on its own, which fakesnow doesn't model, so "
+    "it loads every row unchecked",
+    strict=True,
+)
+def test_write_pandas_skip_file_in_chunks(conn: snowflake.connector.SnowflakeConnection):
+    cur = conn.cursor()
+    cur.execute("create table target (V varchar(2))")
+
+    result = snowflake.connector.pandas_tools.write_pandas(
+        conn, pd.DataFrame({"V": ["abc", "ok"]}), "TARGET", on_error="skip_file", chunk_size=1
+    )
+
+    # a file a chunk: the one with abc fails, the other loads
+    assert result[:3] == (False, 2, 2)
+    cur.execute("select * from target")
+    assert cur.fetchall() == [("ok",)]

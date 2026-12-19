@@ -554,7 +554,7 @@ class FakeSnowflakeCursor:
             return tables[key]
 
         # A failed check aborts DuckDB's transaction, so in one the session has open, where Snowflake fails only the
-        # statement and the transaction goes on, only what Python can decide is checked, see settle_in_python: a
+        # statement and the transaction goes on, only what Python can decide is checked, see python_check: a
         # single INSERT ... VALUES's string literals and binds, and a SELECT of constants' sized casts.
         in_transaction = self._conn._in_transaction or (
             not self._conn._autocommit and isinstance(expression, (exp.Insert, exp.Update, exp.Delete, exp.Merge))
@@ -574,9 +574,14 @@ class FakeSnowflakeCursor:
                 table = text_length.table_name(written)
                 columns = functools.cache(lambda: catalog.column_defaults(target))
                 if isinstance(expression, exp.Insert):
-                    text_length.check_insert(expression, table, lengths, columns, stored)
-                    if in_transaction:
-                        text_length.settle_in_python(expression, params)
+                    # VALUES's checked values are string literals and binds, which Python decides as DuckDB would,
+                    # but quicker, and without aborting a transaction
+                    decide = (
+                        text_length.python_check(expression, params)
+                        if isinstance(expression.expression, exp.Values)
+                        else None
+                    )
+                    text_length.check_insert(expression, table, lengths, columns, stored, decide=decide)
                 else:
                     text_length.check_update(expression, table, lengths, columns, stored)
 

@@ -158,7 +158,16 @@ def write_pandas(
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
     try:
-        count, rejected = _insert_df(conn, df, target_table, quote_identifiers=quote_identifiers, on_error=on_error)
+        # the connector loads a file a chunk, each of which ON_ERROR = CONTINUE or SKIP_FILE settles on its own,
+        # which isn't modelled: those aren't checked when there are several
+        chunked = chunk_size is not None and chunk_size < len(df)
+        count, rejected = _insert_df(
+            conn,
+            df,
+            target_table,
+            quote_identifiers=quote_identifiers,
+            on_error="unchecked" if chunked and on_error.lower() != "abort_statement" else on_error,
+        )
         if target != name:
             conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
             conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")

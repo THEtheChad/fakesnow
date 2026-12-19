@@ -1635,3 +1635,28 @@ def test_copy_into_column_name_reserved_by_snowflake(
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("COPY INTO target (group) FROM @reserved_word_stage")
     assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_missing_file_into_a_varchar_column(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client) -> None:
+    # a VARCHAR(n) column's checks never change the error a missing file gives
+    dcur.execute("create table example (v varchar(2))")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("COPY INTO example FROM 's3://invalid_source' FILES=('foobar.csv')")
+
+    assert "091016 (22000)" in str(excinfo.value)
+
+
+def test_skip_a_file_loaded_before_into_a_varchar_column(
+    cur: snowflake.connector.cursor.SnowflakeCursor, s3_client: S3Client
+) -> None:
+    # a file loaded before is skipped without being read, so the compression it's given doesn't matter
+    cur.execute("create table example (v varchar(2))")
+    bucket = upload_file(s3_client, "a\n", key="one.csv")
+    cur.execute(f"COPY INTO example FROM 's3://{bucket}/' FILES=('one.csv')")
+    assert cur.fetchall()[0][1:4] == ("LOADED", 1, 1)
+
+    cur.execute(f"COPY INTO example FROM 's3://{bucket}/' FILES=('one.csv') FILE_FORMAT=(TYPE=CSV COMPRESSION=GZIP)")
+    assert cur.fetchall()[0][1:] == ("LOAD_SKIPPED", 0, 0, None, 1, "File was loaded before.", None, None, None)
+    cur.execute("select * from example")
+    assert cur.fetchall() == [("a",)]

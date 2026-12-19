@@ -541,11 +541,17 @@ class SessionCatalog:
             return []
 
         names = {table.name, table.alias_or_name}
-        aliases = [item.alias for item in query.expressions if isinstance(item, exp.Alias)]
         columns: list[ColumnMetadata] = []
         for item in query.expressions:
-            if isinstance(item, exp.Star):
-                if any(item.args.values()):
+            star = item.this if isinstance(item, exp.Column) and isinstance(item.this, exp.Star) else item
+            if isinstance(star, exp.Star):
+                if item is not star and (
+                    any(value for arg, value in item.args.items() if arg not in ("this", "table"))
+                    or item.table not in names
+                ):
+                    # a star qualified by anything but the table, eg: its database
+                    return []
+                if any(star.args.values()):
                     # EXCLUDE, ILIKE, REPLACE, RENAME or anything else changes which columns it gives, and how
                     return []
                 columns += metadata.values()
@@ -559,7 +565,12 @@ class SessionCatalog:
                 and (source_column := metadata.get(column.name)) is not None
             ):
                 continue
-            if not column.table and any(fold_ascii(alias) == fold_ascii(column.name) for alias in aliases):
+            if not column.table and any(
+                other is not item
+                and isinstance(other, exp.Alias)
+                and fold_ascii(other.alias) == fold_ascii(column.name)
+                for other in query.expressions
+            ):
                 # it might read another select item's alias
                 continue
             columns.append(source_column._replace(column_name=item.alias_or_name))
@@ -1296,15 +1307,16 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
 
 def _concatenated_length(node: Expr) -> int | None:
     """The length Snowflake gives a concatenation, with || or CONCAT, of sized text casts and string literals: its
-    parts' lengths together, eg: VARCHAR(5) for 'ab'::VARCHAR(2) || 'cde'. None for any other part, or a length as
-    long as the default, which isn't checked.
+    parts' lengths together, each literal at least 1, eg: VARCHAR(5) for 'ab'::VARCHAR(2) || 'cde', and VARCHAR(2)
+    for 'a'::VARCHAR(1) || '', as checked on Snowflake 10.44. None for any other part, which Snowflake may size
+    differently, or a length as long as the default, which Snowflake gives the default and isn't checked.
     """
     while isinstance(node, exp.Paren):
         node = node.this
     if isinstance(node, exp.Cast):
         size = text_length.declared_length(node.to)
     elif isinstance(node, exp.Literal) and node.is_string:
-        size = len(node.this)
+        size = max(len(node.this), 1)
     elif isinstance(node, (exp.DPipe, exp.Concat)):
         parts = [node.this, node.expression] if isinstance(node, exp.DPipe) else node.expressions
         sizes = [_concatenated_length(part) for part in parts]
