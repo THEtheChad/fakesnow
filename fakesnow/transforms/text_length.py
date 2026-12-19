@@ -109,7 +109,7 @@ def check_insert(
     """Check the strings an INSERT writes into the target's columns with a length.
 
     `lengths` maps each such column, lower case as DuckDB matches it, to its name and length, and `columns` gives
-    the target's columns in order with their DEFAULTs as DuckDB SQL, read only when needed. Only VALUES whose rows
+    the target's columns in order with each one's DEFAULT as DuckDB SQL, read only when needed. Only VALUES whose rows
     are all checked values, see is_checked, and a single plain SELECT's checked items are checked. The error names
     `table` as a DML error does, or without a table is a cast's. `load` raises instead the error Snowflake gives
     loading a file's values, with COPY INTO or write_pandas, which are all the file's own text. `strings` says every
