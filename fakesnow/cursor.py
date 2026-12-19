@@ -1,6 +1,7 @@
 # ruff: noqa: SLF001
 from __future__ import annotations
 
+import collections
 import importlib
 import os
 import re
@@ -20,6 +21,10 @@ from snowflake.connector.cursor import ResultMetadata
 from snowflake.connector.result_batch import ResultBatch
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
+from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import Scope, build_scope
+from sqlglot.schema import MappingSchema
 
 import fakesnow.checks as checks
 import fakesnow.expr as expr
@@ -162,7 +167,8 @@ class FakeSnowflakeCursor:
 
         describe = f"DESCRIBE {command}"
         self.execute(describe, *args, **kwargs)
-        return describe_as_result_metadata(self.fetchall())
+        assert self._last_transformed
+        return describe_as_result_metadata(self._describe_timestamp_ltz(self.fetchall(), self._last_transformed.this))
 
     @property
     def description(self) -> list[ResultMetadata] | None:
@@ -200,7 +206,70 @@ class FakeSnowflakeCursor:
             return None
 
         self.execute(f"DESCRIBE {describe}")
-        return self.fetchall()
+        assert self._last_transformed
+        return self._describe_timestamp_ltz(self.fetchall(), self._last_transformed.this)
+
+    def _describe_timestamp_ltz(self, describe_results: list, expression: Expr | None) -> list:
+        """Describe the TIMESTAMPTZ columns that snowflake types as TIMESTAMP_LTZ.
+
+        duckdb has one TIMESTAMPTZ type for snowflake's TIMESTAMP_LTZ and TIMESTAMP_TZ. So sqlglot types
+        the query's columns, using the timestamp types recorded for the tables it reads.
+        """
+
+        tz_columns = [
+            i for i, (_, column_type, *_) in enumerate(describe_results) if column_type == "TIMESTAMP WITH TIME ZONE"
+        ]
+        if not (tz_columns and isinstance(expression, exp.Query)) or _binds_columns_apart_from_position(expression):
+            return describe_results
+
+        try:
+            # Only timestamp types matter; the remaining columns resolve names and expand stars.
+            types = {"TIMESTAMP_LTZ": "TIMESTAMPLTZ", "TIMESTAMP_TZ": "TIMESTAMPTZ"}
+            tables = list({table.name for table in expression.find_all(exp.Table)})
+            column_types = self._conn.catalog.column_types(tables) if tables else []
+            if not (any(data_type == "TIMESTAMP_LTZ" for *_, data_type in column_types) or _makes_ltz(expression)):
+                # nothing the statement reads or computes is a TIMESTAMP_LTZ
+                return describe_results
+            if _too_large_to_infer(expression, column_types):
+                return describe_results
+            columns: dict = {}
+            for catalog, db, table, column, data_type in column_types:
+                columns.setdefault(catalog, {}).setdefault(db, {}).setdefault(table, {})[column] = types.get(
+                    data_type or "", "UNKNOWN"
+                )
+            # Names from the catalog are already normalized; preserve quoted mixed-case identifiers.
+            schema = MappingSchema(columns, dialect="snowflake", normalize=False)
+            query = qualify(
+                expression.copy(),
+                schema=schema,
+                # the catalog's names are as DuckDB stores them, so the session's are too; quoting keeps their spelling
+                catalog=_quoted(self._conn._database),
+                db=_quoted(self._conn._schema),
+                dialect="snowflake",
+                validate_qualify_columns=False,
+                # the qualified query is only typed, never turned back into SQL
+                quote_identifiers=False,
+            )
+            query = annotate_types(query, schema=schema, dialect="snowflake")
+            # inference pairs duckdb's columns with the qualified selects by position, so only when they pair
+            if (
+                not isinstance(query, exp.Query)
+                or _has_unexpanded_star(query)
+                or not _pairs_with_columns(expression, query, describe_results)
+                or not (root := build_scope(query))
+            ):
+                return describe_results
+
+            inference = _LtzInference()
+            ltz = [i in tz_columns and inference.select(root, i) for i in range(len(describe_results))]
+            return [
+                (name, "TIMESTAMP_LTZ", *rest) if ltz[i] else (name, column_type, *rest)
+                for i, (name, column_type, *rest) in enumerate(describe_results)
+            ]
+        except Exception:
+            # Type inference is best effort. SQLGlot can also raise non-SqlglotError exceptions
+            # on unsupported expressions; never let optional metadata break a successful query.
+            return describe_results
 
     def execute(
         self,
@@ -768,6 +837,7 @@ class FakeSnowflakeCursor:
             # rows affected, not the single row those counts are in
             affected_count = int(sum(c[0].as_py() for c in result.columns))
         rowcount = affected_count if affected_count is not None else result.num_rows
+        columns = tuple(self._describe_timestamp_ltz(list(columns), transformed))
         self._store_result(CachedQueryResult(result, rowcount, columns, transformed))
 
     def _try_batch_insert(self, command: str, seqparams: Sequence[Any], **kwargs: Any) -> bool:
@@ -983,6 +1053,305 @@ class FakeResultBatch(ResultBatch):
 
     def populate_data(self, connection: SnowflakeConnection | None = None, **kwargs: Any) -> Self:
         raise NotImplementedError()
+
+
+class _UnsureError(Exception):
+    pass
+
+
+class _LtzInference:
+    """Which of a query's annotated columns are certainly TIMESTAMP_LTZ, see is_ltz.
+
+    Each derived table, CTE or set operation's column is worked out once per statement, and only when a column that's
+    asked about reads it. A source too deep or a query too large to check is not inferred.
+    """
+
+    MAX_DEPTH = 32
+    MAX_STEPS = 100_000
+
+    def __init__(self) -> None:
+        self._memo: dict[tuple[int, int], bool] = {}
+        self._positions: dict[int, dict[str, int | None]] = {}
+        self._steps = 0
+
+    def _step(self, count: int = 1) -> None:
+        self._steps += count
+        if self._steps > self.MAX_STEPS:
+            raise _UnsureError
+
+    def _position(self, scope: Scope, name: str) -> int | None:
+        """The position of a query's column of that name, None when it has none or several."""
+        if (positions := self._positions.get(id(scope))) is None:
+            names = scope.expression.named_selects if isinstance(scope.expression, exp.Query) else []
+            self._step(len(names))
+            positions = {}
+            for i, n in enumerate(names):
+                positions[n] = None if n in positions else i
+            self._positions[id(scope)] = positions
+        self._step()
+        return positions.get(name)
+
+    def select(self, scope: Scope, index: int, depth: int = 0) -> bool:
+        """Whether the query's column at index is certainly a TIMESTAMP_LTZ, False when that's too costly to say."""
+        try:
+            return self._select(scope, index, depth)
+        except _UnsureError:
+            return False
+
+    def _select(self, scope: Scope, index: int, depth: int) -> bool:
+        key = (id(scope), index)
+        if key not in self._memo:
+            if depth > self.MAX_DEPTH:
+                raise _UnsureError
+            if isinstance(scope.expression, exp.SetOperation):
+                # a set operation's column is its branches' columns at the same position
+                left, right = scope.set_operation_scopes
+                ltz = self._select(left, index, depth + 1) and self._select(right, index, depth + 1)
+            else:
+                query = scope.expression
+                selects = query.selects if isinstance(query, exp.Query) else []
+                ltz = index < len(selects) and self._is_ltz(selects[index], scope, depth)
+            self._memo[key] = ltz
+        return self._memo[key]
+
+    def _is_ltz(self, node: Expr, scope: Scope, depth: int) -> bool:
+        """Whether an annotated expression is certainly a TIMESTAMP_LTZ.
+
+        It is when it's a TIMESTAMP_LTZ column or cast, or an expression sqlglot types as TIMESTAMP_LTZ whose every
+        input that could be a timestamp is itself certainly a TIMESTAMP_LTZ. sqlglot doesn't coerce mixed timestamp
+        types as snowflake does, eg: snowflake types COALESCE of a TIMESTAMP_LTZ and a TIMESTAMP_TZ as TIMESTAMP_TZ, so
+        any other input leaves the column as duckdb describes it.
+        """
+        self._step()
+        if isinstance(node, (exp.Alias, exp.Paren)):
+            return self._is_ltz(node.this, scope, depth)
+        if isinstance(node, exp.Cast):
+            return node.to.is_type(exp.DataType.Type.TIMESTAMPLTZ)
+        if isinstance(node, exp.Column):
+            source = scope.sources.get(node.table)
+            if isinstance(source, Scope):
+                # a derived table or CTE's column, as that query types it
+                position = self._position(source, node.name)
+                return position is not None and self._select(source, position, depth + 1)
+            return isinstance(source, exp.Table) and node.is_type(exp.DataType.Type.TIMESTAMPLTZ)
+        if not node.is_type(exp.DataType.Type.TIMESTAMPLTZ):
+            return False
+        return all(self._is_ltz(child, scope, depth) for child in node.iter_expressions() if _may_be_timestamp(child))
+
+
+# the most columns, about a derived table of 1,500, and expressions, about a select of 6,000 casts, inferred before
+# qualifying and typing a statement costs more than describing it is worth
+_MAX_STATEMENT_COLUMNS = 3_000
+_MAX_STATEMENT_NODES = 40_000
+
+
+def _too_large_to_infer(expression: Expr, column_types: Sequence[tuple[str, str, str, str, str | None]]) -> bool:
+    """Whether a statement is too large to qualify and type for its column types.
+
+    Its columns are roughly what qualify and annotate_types work out: its widest select list, with each star counted
+    as the columns it expands to, times its number of queries.
+    """
+    if any(nodes > _MAX_STATEMENT_NODES for nodes, _ in enumerate(expression.walk(), start=1)):
+        return True
+    selects = list(expression.find_all(exp.Select))
+    width = _ExpandedWidth(column_types)
+    return max((width.of(select) for select in selects), default=0) * len(selects) > _MAX_STATEMENT_COLUMNS
+
+
+class _ExpandedWidth:
+    """How many columns each query of a statement has once its stars are expanded, worked out once per query.
+
+    It decides whether a statement is small enough to infer, so it must never count fewer columns than qualify works
+    out, only more. A star over a table, view or temporary table counts its columns in the catalog, the widest where
+    tables in several schemas share its name, and over a derived table or the CTE visible where it's read, that
+    query's columns. Any shape it doesn't recognise, eg: a table function, VALUES, LATERAL, PIVOT, UNPIVOT or a join it
+    didn't walk, counts as too many.
+    """
+
+    UNKNOWN = _MAX_STATEMENT_COLUMNS + 1
+
+    # the args of a table or derived table that don't change its columns
+    _TABLE_ARGS = frozenset({"this", "db", "catalog", "alias", "joins"})
+    _SUBQUERY_ARGS = frozenset({"this", "alias", "joins"})
+
+    def __init__(self, column_types: Sequence[tuple[str, str, str, str, str | None]]) -> None:
+        columns = collections.Counter((catalog, db, table.upper()) for catalog, db, table, *_ in column_types)
+        self._tables: dict[str, int] = {}
+        for (*_, table), count in columns.items():
+            self._tables[table] = max(count, self._tables.get(table, 0))
+        self._widths: dict[int, int] = {}
+
+    def of(self, query: Expr) -> int:
+        if (width := self._widths.get(id(query))) is None:
+            # until it's worked out, eg: a recursive CTE reading itself, it's unknown
+            self._widths[id(query)] = self.UNKNOWN
+            width = self._widths[id(query)] = self._of(query)
+        return width
+
+    def _of(self, query: Expr) -> int:
+        if isinstance(query, exp.Subquery):
+            # joins to a query in parentheses are only counted where it's a relation of a FROM
+            return self.UNKNOWN if query.args.get("joins") else self._relation(query)
+        if isinstance(query, exp.SetOperation):
+            left, right = self.of(query.this), self.of(query.expression)
+            # BY NAME has every column of either branch
+            return left + right if query.args.get("by_name") else max(left, right)
+        if not isinstance(query, exp.Select):
+            return self.UNKNOWN
+        # a star anywhere in a projection, eg: COUNT(*) or OBJECT_CONSTRUCT(*), can stand for every column
+        stars = [projection for projection in query.expressions if projection.find(exp.Star)]
+        if not stars:
+            return len(query.expressions)
+        from_ = query.args.get("from_")
+        joins = query.args.get("joins") or []
+        walked: set[int] = {id(join) for join in joins}
+        relations = _relations(from_.this, walked) if from_ else []
+        for join in joins:
+            relations += _relations(join.this, walked)
+        roots = ([from_] if from_ else []) + joins
+        if query.args.get("laterals") or any(
+            isinstance(node, exp.Join) and id(node) not in walked
+            for root in roots
+            for node in root.walk(prune=lambda node: isinstance(node, (exp.Select, exp.SetOperation)))
+        ):
+            # columns from somewhere the relations above don't include
+            return self.UNKNOWN
+        widths = [(relation.alias_or_name.upper(), self._relation(relation)) for relation in relations]
+        width = len(query.expressions) - len(stars)
+        for star in stars:
+            if isinstance(star, exp.Column) and isinstance(star.this, exp.Star):
+                # the widest of the relations of that name
+                width += max((w for name, w in widths if name == star.table.upper()), default=self.UNKNOWN)
+            else:
+                width += sum(w for _, w in widths)
+        return width
+
+    def _relation(self, relation: Expr) -> int:
+        if isinstance(relation, exp.Subquery):
+            if not self._SUBQUERY_ARGS.issuperset(k for k, v in relation.args.items() if v):
+                return self.UNKNOWN
+            if isinstance(relation.this, (exp.Select, exp.SetOperation)):
+                return self.of(relation.this)
+            return self.UNKNOWN
+        if (
+            not isinstance(relation, exp.Table)
+            or not isinstance(relation.this, exp.Identifier)
+            or not self._TABLE_ARGS.issuperset(k for k, v in relation.args.items() if v)
+        ):
+            return self.UNKNOWN
+        if not relation.db and (cte := _visible_cte(relation)) is not None:
+            # a CTE visible where it's read is the relation, not a table of its name
+            return self.of(cte)
+        return self._tables.get(relation.name.upper(), self.UNKNOWN)
+
+
+def _relations(relation: Expr, walked: set[int]) -> list[Expr]:
+    """The relations a FROM or JOIN reads, eg: each table of a parenthesised join (a JOIN b), and the joins walked."""
+    if (
+        isinstance(relation, exp.Subquery)
+        and not isinstance(relation.this, (exp.Select, exp.SetOperation))
+        # unwrapped only when nothing but its joins can change its columns, eg: not a PIVOT
+        and _ExpandedWidth._SUBQUERY_ARGS.issuperset(k for k, v in relation.args.items() if v)
+    ):
+        relations = _relations(relation.this, walked)
+    else:
+        relations = [relation]
+    for join in relation.args.get("joins") or []:
+        walked.add(id(join))
+        relations += _relations(join.this, walked)
+    return relations
+
+
+def _visible_cte(table: exp.Table) -> Expr | None:
+    """The query of the CTE a table name refers to, as SQL scopes it.
+
+    In a CTE only the CTEs declared before it in its WITH are visible, and itself in a WITH RECURSIVE; in a query's
+    body, all of its WITH's CTEs; then the enclosing queries' WITHs.
+    """
+    name = table.name.upper()
+    node: Expr = table
+    while (parent := node.parent) is not None:
+        if isinstance(parent, exp.With) and isinstance(node, exp.CTE):
+            declared = parent.expressions
+            position = next(i for i, cte in enumerate(declared) if cte is node)
+            visible = declared[: position + (1 if parent.args.get("recursive") else 0)]
+        elif isinstance(parent, exp.Query) and (with_ := parent.args.get("with_")) is not None and node is not with_:
+            visible = with_.expressions
+        else:
+            visible = []
+        for cte in reversed(visible):
+            if cte.alias_or_name.upper() == name:
+                return cte.this
+        node = parent
+    return None
+
+
+def _makes_ltz(expression: Expr) -> bool:
+    """Whether an expression has something sqlglot types as TIMESTAMP_LTZ other than a column, eg: a cast to it or
+    CURRENT_TIMESTAMP; everything else sqlglot types as TIMESTAMP_LTZ gets it from one of these."""
+    return any(
+        isinstance(node, (exp.CurrentTimestamp, exp.Localtimestamp, exp.TimestampLtzFromParts))
+        or (isinstance(node, exp.DataType) and node.this == exp.DataType.Type.TIMESTAMPLTZ)
+        for node in expression.walk()
+    )
+
+
+def _binds_columns_apart_from_position(expression: Expr) -> bool:
+    """Whether a statement binds some columns otherwise than by their position in a query's select list.
+
+    That's a source's columns named by an alias list, eg: t AS a(x, y) or WITH c(x, y), a set operation that matches
+    its branches' columns by name, and a USING or NATURAL join, whose SELECT * puts the joined columns first in sqlglot
+    and where they are in the table in duckdb. qualify pairs such columns by position, which isn't always how snowflake
+    or duckdb binds them.
+    """
+    return (
+        any(alias.columns for alias in expression.find_all(exp.TableAlias))
+        or any(operation.args.get("by_name") for operation in expression.find_all(exp.SetOperation))
+        or any(join.args.get("using") or join.method == "NATURAL" for join in expression.find_all(exp.Join))
+    )
+
+
+def _has_unexpanded_star(query: Expr) -> bool:
+    """Whether qualify left a star in any select list, eg: a table function's f.*, which stands for several columns."""
+    return any(_is_star(projection) for select in query.find_all(exp.Select) for projection in select.expressions)
+
+
+def _is_star(projection: Expr) -> bool:
+    return isinstance(projection, exp.Star) or (
+        isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
+    )
+
+
+def _pairs_with_columns(expression: exp.Query, query: exp.Query, describe_results: list) -> bool:
+    """Whether a statement's qualified select list pairs, position by position, with duckdb's result columns.
+
+    The names only catch columns that drifted apart, so they're compared only where the statement names a column: by
+    an alias, or as a column. Every other expression is named differently by qualify, eg: a cast by what it casts, and
+    by duckdb, eg: CAST(I AS TEXT). Where the statement's select list has a star, the columns qualify expanded it to
+    are compared.
+    """
+    if len(query.selects) != len(describe_results):
+        return False
+    written = expression.selects
+    if len(written) != len(query.selects) or any(_is_star(select) for select in written):
+        # an aliased column keeps its alias, every other aliased expression may be qualify's name for it
+        written = [select if isinstance(select.unalias(), exp.Column) else select.unalias() for select in query.selects]
+    for select, (name, *_) in zip(written, describe_results, strict=True):
+        named = select.alias if isinstance(select, exp.Alias) else select.name if isinstance(select, exp.Column) else ""
+        if named and expr.decode_ident(named) != expr.decode_ident(name):
+            return False
+    return True
+
+
+def _may_be_timestamp(node: Expr) -> bool:
+    if node.type is None or node.is_type(exp.DataType.Type.UNKNOWN, exp.DataType.Type.NULL):
+        # a date part, eg: DATEADD's DAY, has no type but is never a value
+        return not isinstance(node, (exp.Var, exp.Identifier, exp.DataType))
+    return node.type.this in exp.DataType.TEMPORAL_TYPES
+
+
+def _quoted(name: str | None) -> str | None:
+    return exp.to_identifier(name, quoted=True).sql(dialect="snowflake") if name else None
 
 
 def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[tuple[str, str], ...]]:

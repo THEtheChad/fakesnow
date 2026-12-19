@@ -9,6 +9,7 @@ import snowflake.connector.cursor
 import snowflake.connector.errors
 
 from tests.matchers import IsResultMetadata
+from tests.utils import indent
 
 
 def test_show_columns(dcur: snowflake.connector.cursor.SnowflakeCursor):
@@ -134,6 +135,15 @@ def test_show_objects_comment(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("comment on table t_comment is 'updated comment'")
     dcur.execute("show objects like 't_comment'")
     assert dcur.fetchall()[0]["comment"] == "updated comment"
+
+
+def test_show_columns_timestamp_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (l timestamp_ltz)")
+
+    cur.execute("show columns in example")
+    assert indent([(r[2], r[3]) for r in cur.fetchall()]) == [
+        ("L", '{\n  "type": "TIMESTAMP_LTZ",\n  "precision": 0,\n  "scale": 9,\n  "nullable": true\n}')
+    ]
 
 
 def test_show_databases(dcur: snowflake.connector.cursor.SnowflakeCursor):

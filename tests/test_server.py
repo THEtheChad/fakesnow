@@ -23,6 +23,7 @@ from pandas.testing import assert_frame_equal
 from snowflake.connector.constants import QueryStatus
 from snowflake.connector.cursor import ResultMetadata
 
+import fakesnow.cursor
 from tests.utils import indent
 
 
@@ -1148,6 +1149,17 @@ def test_server_retrieves_stored_query_result_from_another_connection(server: di
         assert cur.fetchall() == [(42,)]
 
 
+def test_server_describe_only_temporary_table(server: dict) -> None:
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create temporary table example (l timestamp_ltz, z timestamp_tz)")
+        metadata = cur.describe("select l, z from example")
+        assert metadata is not None
+        assert [(m.name, m.type_code) for m in metadata] == [("L", 6), ("Z", 7)]
+
+
 def test_server_query_status_for_unknown_id(sconn: snowflake.connector.SnowflakeConnection) -> None:
     assert sconn.get_query_status("00000000-0000-0000-0000-000000000000") == QueryStatus.NO_DATA
 
@@ -1218,3 +1230,134 @@ def test_server_fetch_multiple_arrow_batches(scur: snowflake.connector.cursor.Sn
 
     timestamp = datetime.datetime(2024, 1, 2, 3, 4, 5, 123456)
     assert scur.fetchall() == [(i, None if i % 2 == 0 else "héllo", Decimal("12.34"), timestamp) for i in range(5000)]
+
+
+def test_server_timestamp_ltz_description(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    scur.execute(
+        "select '2026-10-26 01:02:03+09:00'::timestamp_ltz as l, '2026-10-26 01:02:03+09:00'::timestamp_tz as z"
+    )
+
+    assert [(d.name, d.type_code) for d in (scur.description or ())] == [("L", 6), ("Z", 7)]
+
+
+def test_server_timestamp_ltz_value(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    # the connector reads a timestamp_ltz in the session's TIMEZONE, it's the same instant in any zone
+    scur.execute("select '2026-10-26 01:02:03+09:00'::timestamp_ltz as l")
+
+    assert scur.fetchall() == [(datetime.datetime(2026, 10, 25, 16, 2, 3, tzinfo=pytz.utc),)]
+
+
+def test_server_timestamp_ltz_json_result(server: dict) -> None:
+    # JSON results type a timestamp_ltz as LTZ too, and send it without the offset a timestamp_tz has
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = "json"
+    with snowflake.connector.connect(**server, database="db1", schema="schema1") as conn, conn.cursor() as cur:
+        cur.execute(
+            "select '2026-10-26 01:02:03+09:00'::timestamp_ltz as l, '2026-10-26 01:02:03+09:00'::timestamp_tz as z"
+        )
+
+        assert [(d.name, d.type_code) for d in (cur.description or ())] == [("L", 6), ("Z", 7)]
+        assert cur.fetchall() == [
+            (
+                datetime.datetime(2026, 10, 25, 16, 2, 3, tzinfo=pytz.utc),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, tzinfo=pytz.FixedOffset(540)),
+            )
+        ]
+
+
+@pytest.mark.parametrize("result_format", ["arrow", "json"])
+def test_server_timestamp_ltz_mixed_with_tz(server: dict, result_format: str) -> None:
+    # snowflake types an expression of a TIMESTAMP_LTZ and a TIMESTAMP_TZ as TIMESTAMP_TZ
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    with snowflake.connector.connect(**server, database="db1", schema="schema1") as conn, conn.cursor() as cur:
+        cur.execute("select coalesce(null::timestamp_ltz, '2026-10-26 01:02:03+09:00'::timestamp_tz) as ts")
+
+        assert [(d.name, d.type_code) for d in (cur.description or ())] == [("TS", 7)]
+        assert cur.fetchall() == [(datetime.datetime(2026, 10, 26, 1, 2, 3, tzinfo=pytz.FixedOffset(540)),)]
+
+
+@pytest.mark.parametrize("result_format", ["arrow", "json"])
+def test_server_timestamp_ltz_of_a_statement_too_large_to_infer(
+    server: dict, monkeypatch: pytest.MonkeyPatch, result_format: str
+) -> None:
+    # a statement too large to infer TIMESTAMP_LTZ for isn't qualified, so it takes no longer than without the inference
+    qualified = []
+    monkeypatch.setattr(fakesnow.cursor, "qualify", lambda *args, **kwargs: qualified.append(args))
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    # fakesnow takes about a second to run it, the default network timeout
+    with (
+        snowflake.connector.connect(**server | {"network_timeout": 30}, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        query = "select " + ", ".join(f"null::timestamp_tz x{i}" for i in range(1500))
+        for _ in range(6):
+            query = f"select * from ({query})"
+        cur.execute(f"with unused as (select current_timestamp) {query}")
+        assert {d.type_code for d in (cur.description or ())} == {7}
+    assert qualified == []
+
+
+@pytest.mark.parametrize("result_format", ["arrow", "json"])
+def test_server_timestamp_ltz_of_stars_too_large_to_infer(
+    server: dict, monkeypatch: pytest.MonkeyPatch, result_format: str
+) -> None:
+    # a star is as many columns as it expands to: 1,500 through 13 queries is too many to infer
+    qualified = []
+    monkeypatch.setattr(fakesnow.cursor, "qualify", lambda *args, **kwargs: qualified.append(args))
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    with (
+        snowflake.connector.connect(**server | {"network_timeout": 30}, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "create table example (" + ", ".join(f"x{i} timestamp_tz" for i in range(1500)) + ", l timestamp_ltz)"
+        )
+        query = "select * exclude (l) from example"
+        for _ in range(12):
+            query = f"select * from ({query})"
+        cur.execute(query)
+        assert {d.type_code for d in (cur.description or ())} == {7}
+    assert qualified == []
+
+
+@pytest.mark.parametrize("result_format", ["arrow", "json"])
+def test_server_timestamp_ltz_of_stars_beside_a_cte_named_like_their_table(
+    server: dict, monkeypatch: pytest.MonkeyPatch, result_format: str
+) -> None:
+    # the inner example is only that CTE's, so the outer stars read the table of 1,501 columns, too many to infer
+    qualified = []
+    monkeypatch.setattr(fakesnow.cursor, "qualify", lambda *args, **kwargs: qualified.append(args))
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    with (
+        snowflake.connector.connect(**server | {"network_timeout": 30}, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "create table example (" + ", ".join(f"x{i} timestamp_tz" for i in range(1500)) + ", l timestamp_ltz)"
+        )
+        query = "select * exclude (l) from example"
+        for _ in range(36):
+            query = f"select * from ({query})"
+        cur.execute(f"with unused as (with example as (select 1 x) select * from example) {query}")
+        assert {d.type_code for d in (cur.description or ())} == {7}
+    assert qualified == []
+
+
+@pytest.mark.parametrize("result_format", ["arrow", "json"])
+def test_server_timestamp_ltz_of_stars_over_a_pivot(
+    server: dict, monkeypatch: pytest.MonkeyPatch, result_format: str
+) -> None:
+    # a pivot's columns aren't counted, so it's too many to infer
+    qualified = []
+    monkeypatch.setattr(fakesnow.cursor, "qualify", lambda *args, **kwargs: qualified.append(args))
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    with (
+        snowflake.connector.connect(**server | {"network_timeout": 30}, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table narrow (k int, z timestamp_tz, l timestamp_ltz)")
+        query = "select * from narrow pivot (max(z) for k in (" + ", ".join(str(i) for i in range(1500)) + "))"
+        for _ in range(36):
+            query = f"select * from ({query})"
+        cur.execute(query)
+        assert {d.type_code for d in (cur.description or ())} <= {0, 7}
+    assert qualified == []

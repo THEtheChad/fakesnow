@@ -106,7 +106,7 @@ class SessionCatalog:
     DROP, TRUNCATE, COMMENT ON TABLE) targets only $current.
 
     DuckDB stores session temporary tables in a single flat temp.main namespace and does
-    not persist Snowflake-only metadata (VARCHAR(N) lengths, ARRAY/OBJECT types or load history).
+    not persist Snowflake-only metadata (VARCHAR(N) lengths, ARRAY/OBJECT/TIMESTAMP_LTZ types or load history).
     SessionCatalog owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
       - Table comments: DuckDB native COMMENT ON TABLE for both permanent and temporary tables.
       - Temporary tables: temp.main overlay tables/views keyed by temp_id, cleaned up
@@ -121,6 +121,10 @@ class SessionCatalog:
     def resolve_qualified(self, database: str, schema: str, table: str) -> TempTable | None:
         """Resolve an explicit (database, schema, table) against live session temp tables."""
         return self._store.resolve_qualified_temp(database, schema, table)
+
+    def column_types(self, tables: Sequence[str]) -> list[tuple[str, str, str, str, str | None]]:
+        """Return (database, schema, table, column, declared type) for the named tables a bound statement reads."""
+        return self._store.column_types(tables)
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
@@ -268,7 +272,10 @@ class SessionCatalog:
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self._store.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
-            self._rewrite_references(bound_expr, current_database, current_schema, live, skip_ids)
+            # DESCRIBE <query>, eg: from cursor.describe(), reads the query's sources without running it
+            described = bound_expr.this if isinstance(bound_expr, exp.Describe) else None
+            root = described if isinstance(described, exp.Query) else bound_expr
+            self._rewrite_references(root, current_database, current_schema, live, skip_ids)
         return make_bound(bound_expr, resolved_target)
 
     def describe_sql(
@@ -1029,7 +1036,7 @@ def _check_select_columns_named(expression: exp.Create) -> None:
 
 
 def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnMetadata]:
-    """Extract the VARCHAR/TEXT lengths and declared semi-structured types of the columns a statement defines."""
+    """Extract the VARCHAR/TEXT lengths and declared semi-structured and timestamp types of a statement's columns."""
     # an explicit column list, eg: CREATE VIEW v (a, b) AS ..., names the query's columns by position
     listed: list[str] = []
     if isinstance(expression, exp.Create):
@@ -1062,7 +1069,7 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
             declared = col.to if isinstance(col, exp.Cast) else None
             dts = [dt for dt in e.find_all(exp.DataType) if dt.this in text_types]
 
-        data_type = declared.meta.get(SNOWFLAKE_TYPE) if isinstance(declared, exp.DataType) else None
+        data_type = _declared_type(declared) if isinstance(declared, exp.DataType) else None
         if not (dts or data_type):
             continue
 
@@ -1094,6 +1101,15 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
         columns.append(ColumnMetadata(col_name, character_maximum_length=size))
 
     return columns
+
+
+def _declared_type(data_type: exp.DataType) -> str | None:
+    """The snowflake type a column was declared with, where DuckDB stores it as a type it shares with another."""
+    if data_type.this == exp.DataType.Type.TIMESTAMPLTZ:
+        return "TIMESTAMP_LTZ"
+    if data_type.this == exp.DataType.Type.TIMESTAMPTZ:
+        return "TIMESTAMP_TZ"
+    return data_type.meta.get(SNOWFLAKE_TYPE)
 
 
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:
