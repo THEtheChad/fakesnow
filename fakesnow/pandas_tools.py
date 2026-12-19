@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import uuid
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+from snowflake.connector.errors import ProgrammingError
+
 from fakesnow.conn import FakeSnowflakeConnection
+from fakesnow.expr import normalise_ident
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -108,13 +112,31 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn, df, name, _sf_ident)
+    try:
+        count = _insert_df(conn, df, name, _sf_ident)
+    except ProgrammingError as e:
+        if e.errno != 2003:
+            raise
+        # as Snowflake fails the connector's COPY INTO a missing table, or one in a missing schema or database
+        shown = ".".join(
+            _display(part if quote_identifiers else normalise_ident(part))
+            for part in (database, schema, table_name)
+            if part
+        )
+        raise ProgrammingError(
+            msg=f"SQL compilation error:\nTable '{shown}' does not exist", errno=1757, sqlstate="42601"
+        ) from e
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
 
     # return success
     return (True, len(mock_copy_results), count, mock_copy_results)
+
+
+def _display(name: str) -> str:
+    """A name as Snowflake shows it in an error, quoted unless it's a valid unquoted name."""
+    return name if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name) else f'"{name}"'
 
 
 def _insert_df(
