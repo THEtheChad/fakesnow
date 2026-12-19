@@ -1072,3 +1072,75 @@ def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
 
     dcur.execute("SELECT a FROM example")
     assert dcur.fetchall() == [{"A": 3}]
+
+
+def test_identifier_table_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "GROUP" (x int)')
+    cur.execute('insert into "GROUP" values (1)')
+    cur.execute("select g.x from identifier('group') g")
+    assert cur.fetchall() == [(1,)]
+
+
+def test_identifier_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table example ("NULL" int)')
+    cur.execute("insert into example values (42)")
+    cur.execute("select identifier('null') from example")
+    assert cur.fetchall() == [(42,)]
+
+
+def test_identifier_table_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (x int)")
+    cur.execute("insert into example values (1)")
+    cur.execute("select e.x from identifier('example') e")
+    assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("name", ["group", "null", "order", "qualify"])
+def test_create_table_as_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    cur.execute("create table source (x int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create table copied ({name} int) as select x from source")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_create_table_as_star_from_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "GROUP" (x int)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table copied (y int) as select * from group")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_create_table_as_star_from_name_reserved_by_duckdb(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table pivot (semi int)")
+    cur.execute("insert into pivot values (1)")
+    cur.execute("create table copied (anti int) as select * from pivot")
+    cur.execute("select anti from copied")
+    assert cur.fetchall() == [(1,)]
+
+
+def test_create_table_as_star_from_missing_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table copied (y int) as select * from missing")
+    assert "002003 (42S02)" in str(excinfo.value)
+
+
+def test_create_table_as_star_from_alias_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table copied (y int) as select * from (select 1 as x) as order")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["group", "order"])
+def test_unquoted_temporary_table_name_reserved_by_snowflake(
+    cur: snowflake.connector.cursor.SnowflakeCursor, name: str
+):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create temporary table {name} (x int)")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["group", "order"])
+def test_unquoted_temporary_view_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create temporary view {name} as select 1 as x")
+    assert "001003 (42000)" in str(excinfo.value)

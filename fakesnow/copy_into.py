@@ -18,6 +18,7 @@ from sqlglot import Expr, exp
 import fakesnow.transforms.stage as stage
 import fakesnow.transforms.text_length as text_length
 from fakesnow import logger
+from fakesnow.dialect import FakesnowDuckDB
 from fakesnow.expr import decode_ident, encode_ident
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
@@ -128,7 +129,7 @@ def copy_into(
                 error_count = 1
                 first_error_message = "File was loaded before."
             else:
-                sql = i.sql(dialect="duckdb")
+                sql = i.sql(dialect=FakesnowDuckDB)
                 logger.log_sql(sql, params)
                 duck_conn.execute(sql, params)
                 (affected_count,) = duck_conn.fetchall()[0]
@@ -578,7 +579,7 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
     for p in expr.find_all(exp.Parameter):
         if p == dollar1 and p.parent and (key := p.parent.expression.find(exp.JSONPathKey)):
             assert p.parent.parent, expr
-            p.parent.parent.args["this"] = exp.to_identifier(key.this)
+            p.parent.parent.args["this"] = exp.Identifier(this=key.this, quoted=True)
 
     return expr
 

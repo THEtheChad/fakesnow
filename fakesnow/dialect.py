@@ -55,9 +55,32 @@ class FakesnowDuckDB(DuckDB):
         def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
             this = expression.this
             if this and this.is_string and "expressions" not in expression.args:
+                if this.name.lower() in SNOWFLAKE_RESERVED_NAMES:
+                    # a word Snowflake reserves is a name here, which sqlglot would parse as SQL, eg: NULL
+                    return exp.to_identifier(this.name.upper(), quoted=True).sql(DuckDB)
                 # IDENTIFIER() holds a name, not SQL, so quote reserved words inside it like DuckDB does.
                 return sqlglot.maybe_parse(this.name).sql(DuckDB)
             return super().dynamicidentifier_sql(expression)
+
+
+def check_table_names(expression: Expr) -> None:
+    """Reject an unquoted table name Snowflake rejects, before the session catalog renames temporary tables.
+
+    Only a name's first part is checked, as DuckDB accepts a reserved word after a dot.
+    """
+    for table in expression.find_all(exp.Table):
+        first = next((part for part in (table.args.get("catalog"), table.args.get("db"), table.this) if part), None)
+        check_unquoted_name(first)
+
+
+def check_unquoted_name(name: Expr | None) -> None:
+    """Reject a name Snowflake rejects unquoted, such as GROUP or NULL."""
+    if isinstance(name, exp.Null) or (
+        isinstance(name, exp.Identifier) and not name.quoted and name.name.lower() in SNOWFLAKE_RESERVED_NAMES
+    ):
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\nsyntax error unexpected '{name.sql()}'.", errno=1003, sqlstate="42000"
+        )
 
 
 def parse(command: str) -> list[Expr | None]:
