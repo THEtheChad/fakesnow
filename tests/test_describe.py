@@ -1,5 +1,7 @@
 # ruff: noqa: E501
 
+import time
+
 import pytest
 import snowflake.connector
 import snowflake.connector.cursor
@@ -92,7 +94,7 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
             XINT INT, XINTEGER INTEGER, XBIGINT BIGINT, XSMALLINT SMALLINT, XTINYINT TINYINT, XBYTEINT BYTEINT,
             XVARCHAR20 VARCHAR(20), XVARCHAR VARCHAR, XTEXT TEXT,
             XTIMESTAMP TIMESTAMP, XTIMESTAMP_NTZ TIMESTAMP_NTZ, XTIMESTAMP_NTZ9 TIMESTAMP_NTZ(9), XTIMESTAMP_TZ TIMESTAMP_TZ, XDATE DATE, XTIME TIME,
-            XBINARY BINARY, /* XARRAY ARRAY, XOBJECT OBJECT */ XVARIANT VARIANT
+            XBINARY BINARY, XARRAY ARRAY, XOBJECT OBJECT, XVARIANT VARIANT
         )
         """
     )
@@ -135,6 +137,8 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
         {"name": "XDATE", "type": "DATE", **common},
         {"name": "XTIME", "type": "TIME(9)", **common},
         {"name": "XBINARY", "type": "BINARY(8388608)", **common},
+        {"name": "XARRAY", "type": "ARRAY", **common},
+        {"name": "XOBJECT", "type": "OBJECT", **common},
         {"name": "XVARIANT", "type": "VARIANT", **common},
     ]
 
@@ -368,3 +372,17 @@ def test_description_update(dcur: snowflake.connector.cursor.DictCursor):
         ResultMetadata(name='number of multi-joined rows updated', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True)
     ]
     # fmt: on
+
+
+@pytest.mark.parametrize("kind", ["table", "temporary table"])
+@pytest.mark.parametrize(("declared", "described"), [("array", "ARRAY"), ("varchar(10)", "VARCHAR(10)")])
+def test_describe_table_of_many_columns(
+    cur: snowflake.connector.cursor.SnowflakeCursor, kind: str, declared: str, described: str
+):
+    # the columns' metadata is written in one statement, not a row at a time
+    start = time.monotonic()
+    cur.execute(f"create {kind} example (" + ", ".join(f"x{i} {declared}" for i in range(1501)) + ")")
+    assert time.monotonic() - start < 2
+
+    cur.execute("describe table example")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [(f"X{i}", described) for i in range(1501)]
