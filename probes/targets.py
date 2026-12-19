@@ -16,7 +16,7 @@ import secrets
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +26,7 @@ import snowflake.connector
 from snowflake.connector import SnowflakeConnection
 
 import fakesnow
+from fakesnow.expr import decode_ident
 from fakesnow.instance import FakeSnow
 from probes.outcome import ErrorInfo
 
@@ -220,7 +221,12 @@ class Session:
         """
         assert self.fakesnow_session, "Snowflake lists temporary tables with SHOW TABLES"
         live = self.fakesnow_session().catalog._store.live_temp_tables()  # noqa: SLF001
-        tables = {table.physical_name: name for name, table in live.items() if table.kind == "TABLE"}
+        # names are kept as DuckDB holds them, with a quoted name's lowercase letters encoded (#524)
+        tables = {
+            table.physical_name: (decode_ident(database), decode_ident(schema), decode_ident(name))
+            for (database, schema, name), table in live.items()
+            if table.kind == "TABLE"
+        }
         cur = self.conn.cursor()
         # DuckDB's catalog function, which fakesnow passes through
         cur.execute("select table_name, table_oid from duckdb_tables() where temporary")
@@ -235,7 +241,7 @@ class Session:
 
 
 @contextmanager
-def open_target(target: str, names: Names, snowflake_config: SnowflakeConfig | None = None) -> Iterator[Session]:
+def open_target(target: str, names: Names, snowflake_config: SnowflakeConfig | None = None) -> Generator[Session]:
     if target == SNOWFLAKE:
         if not snowflake_config:
             raise TargetError(
@@ -255,7 +261,7 @@ def open_target(target: str, names: Names, snowflake_config: SnowflakeConfig | N
 
 
 @contextmanager
-def _snowflake(names: Names, config: SnowflakeConfig) -> Iterator[Session]:
+def _snowflake(names: Names, config: SnowflakeConfig) -> Generator[Session]:
     def connect(schema: str | None = None) -> SnowflakeConnection:
         return snowflake.connector.connect(
             **config.params,
@@ -323,7 +329,7 @@ def _drop_run_objects(conn: SnowflakeConnection, names: Names) -> None:
 
 
 @contextmanager
-def _fakesnow(names: Names) -> Iterator[Session]:
+def _fakesnow(names: Names) -> Generator[Session]:
     with fakesnow.patch():
         conn = snowflake.connector.connect(database=names.database)
         try:
@@ -342,7 +348,7 @@ def _fakesnow(names: Names) -> Iterator[Session]:
 
 
 @contextmanager
-def _fakesnow_server(names: Names) -> Iterator[Session]:
+def _fakesnow_server(names: Names) -> Generator[Session]:
     if not callable(_start_server):
         raise TargetError("fakesnow.server was imported as a module before probes: start probes first")
     # uvicorn configures its logging as it starts, so it's quietened after (only its start-up lines get through)
@@ -373,7 +379,7 @@ def _fakesnow_server(names: Names) -> Iterator[Session]:
 
 
 @contextmanager
-def _fresh_server_instance() -> Iterator[Any]:
+def _fresh_server_instance() -> Generator[Any]:
     """Serve logins from a fakesnow instance of the target's own while it's open, and yield the server module.
 
     Every server in a process serves the same instance (fakesnow.server.shared_fs), so what one run leaves there,
@@ -402,7 +408,7 @@ def _fresh_server_instance() -> Iterator[Any]:
 
 
 @contextmanager
-def _quiet(*loggers: str) -> Iterator[None]:
+def _quiet(*loggers: str) -> Generator[None]:
     """The server logs every request, and every failure with a traceback: the outcomes already hold what failed."""
     levels = {name: logging.getLogger(name).level for name in loggers}
     for name in loggers:

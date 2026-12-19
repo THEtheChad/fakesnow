@@ -16,10 +16,10 @@ from typing import Any
 import snowflake.connector.errors
 from snowflake.connector.cursor import SnowflakeCursor
 
-try:  # connector 5
-    from snowflake.connector._internal.type_codes import FIELD_ID_TO_NAME
-except ModuleNotFoundError:  # connector 4
-    from snowflake.connector.constants import FIELD_ID_TO_NAME  # pyright: ignore[reportPrivateImportUsage]
+try:  # connector 4, and connector 5 from 5.4
+    from snowflake.connector.constants import FIELD_ID_TO_NAME
+except ImportError:  # connector 5 before 5.4
+    from snowflake.connector._internal.type_codes import FIELD_ID_TO_NAME  # ty: ignore[import-not-found]
 
 _CODES_PREFIX = re.compile(r"^\d{6} \([0-9A-Za-z/]{2,5}\): ")
 

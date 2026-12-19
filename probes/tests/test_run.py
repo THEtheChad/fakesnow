@@ -79,8 +79,10 @@ def test_fakesnow_and_server_agree(case_dir: Path):
     sessions = reference.outcomes["run.sessions"].value
     assert sessions["mine"].rows == ()
     assert sessions["other"].errno == 2003
-    assert reference.outcomes["run.after"].steps[0].result.rows == (("{schema}",),)  # pyright: ignore[reportOptionalMemberAccess]
-    assert reference.outcomes["run.error"].steps[0].error.sqlstate == "42S02"  # pyright: ignore[reportOptionalMemberAccess]
+    after = reference.outcomes["run.after"].steps[0].result
+    assert after and after.rows == (("{schema}",),)
+    error = reference.outcomes["run.error"].steps[0].error
+    assert error and error.sqlstate == "42S02"
 
 
 def test_cli_exit_code_and_reports(case_dir: Path, tmp_path: Path):

@@ -265,7 +265,9 @@ def outcome_rows(case: Case, outcomes: Sequence[Outcome | None]) -> list[tuple[s
     if any(o.setup_error for o in present):
         rows.append(("setup", [_md_step(o.setup_error, case) if o and o.setup_error else "ok" for o in outcomes]))
     if case.run:
-        rows.append((f"`{case.run.__name__}`", [_md_python(o, case) if o else "" for o in outcomes]))
+        rows.append(
+            (f"`{getattr(case.run, '__name__', case.run)}`", [_md_python(o, case) if o else "" for o in outcomes])
+        )
     for i, sql in enumerate(case.statements):
         cells = [_md_step(o.steps[i], case) if o and i < len(o.steps) else "" for o in outcomes]
         rows.append((_md_code(sql), cells))
