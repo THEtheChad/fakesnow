@@ -1,7 +1,7 @@
 """Query shapes: FLATTEN and LATERAL, window functions and QUALIFY, MERGE, GROUP BY ALL."""
 
 from probes import Case, Compare, Expected
-from probes.cases._gaps import DECIMAL_NOT_INT, SUM_FLOAT
+from probes.cases._gaps import DECIMAL_NOT_INT
 
 FLAT = [
     "create or replace table q_flat (id int, tags variant)",
@@ -95,7 +95,7 @@ CASES = [
         setup=WIN,
         sql="select g, v, sum(v) over (partition by g order by v rows between unbounded preceding and current row) "
         "from q_win order by g, v",
-        expected=SUM_FLOAT,
+        expected=DECIMAL_NOT_INT,
         # Expression labels vary; this case checks values/types.
         compare=Compare(names=False),
     ),
@@ -167,8 +167,6 @@ CASES = [
             "merge into q_tgt t using q_src s on t.id = s.id when matched then update set t.v = s.v",
             "select id, v from q_tgt order by id",
         ],
-        expected=Expected(
-            ["#492"], "MERGE with a source alias and no WHEN NOT MATCHED clause fails: binder error on the alias"
-        ),
+        expected=DECIMAL_NOT_INT,
     ),
 ]

@@ -138,7 +138,6 @@ CASES = [
         description="CREATE FILE FORMAT with a quoted name containing a single quote",
         refs=["#475"],
         sql="""create or replace file format "o'brien" type = csv""",
-        expected=Expected(["#475"], "fakesnow pastes the name into SQL unescaped: parse error"),
     ),
     Case(
         id="ddl.schema-apostrophe",
@@ -160,7 +159,7 @@ CASES = [
     Case(
         id="ddl.qualified-temporary-table",
         description="A temporary table created and read with a fully qualified name",
-        refs=["#472"],
+        refs=["#510"],
         sql=[
             "create or replace temporary table {database}.{schema}.ddl_qtemp as select 1 as x",
             "select * from {database}.{schema}.ddl_qtemp",
@@ -178,7 +177,6 @@ CASES = [
         ],
         sql="select * from ddl_tt",
         teardown=["drop schema if exists {database}.{schema}_S2"],
-        expected=Expected(["#479"], "DuckDB keeps all temporary tables in one catalog, searched first"),
     ),
     Case(
         id="ddl.temporary-shadows-permanent",
@@ -241,7 +239,6 @@ CASES = [
         description="SHOW TABLES LIKE: name, database, schema, kind, comment",
         setup=INFO,
         run=show_tables,
-        expected=Expected(["#490"], "SHOW TABLES doesn't report the table's comment"),
     ),
     Case(
         id="ddl.show-tables-columns",
@@ -250,7 +247,7 @@ CASES = [
         expected=Expected(
             ["#490"],
             "SHOW TABLES' columns differ from current Snowflake's in order and set (kind, budget, "
-            "is_interactive, row_timestamp, error_logging)",
+            "is_interactive, row_timestamp, error_logging, is_cluster_by_auto)",
         ),
     ),
     Case(
@@ -258,7 +255,6 @@ CASES = [
         description="SHOW COLUMNS IN TABLE: name, data type JSON, nullability, kind",
         setup=INFO,
         run=show_columns,
-        expected=Expected(["#490"], "SHOW COLUMNS reports a NOT NULL column as nullable"),
     ),
     Case(
         id="ddl.show-schemas",

@@ -99,7 +99,6 @@ CASES = [
         description="LISTAGG without a separator concatenates directly",
         setup=NAMES,
         sql="select listagg(s) within group (order by s) from f_names where g = 1",
-        expected=Expected(["tobymao/sqlglot#8819"], "LISTAGG without a separator joins with ','; Snowflake with ''"),
         # Expression labels vary; this case checks values/types.
         compare=Compare(names=False),
     ),

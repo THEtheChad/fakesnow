@@ -1,7 +1,7 @@
 """Dates and timestamps: DATE_TRUNC, the three timestamp types, and date functions. The run sets TIMEZONE to UTC."""
 
 from probes import Case, Compare, Expected
-from probes.cases._gaps import DUPLICATE_NAMES, ERROR_CODES
+from probes.cases._gaps import ERROR_CODES
 
 TYPES_ONLY = Compare(rows=False)
 TZ_OFFSET = "fakesnow's TIMESTAMP_TZ is DuckDB's TIMESTAMPTZ, which keeps only the UTC instant, so the offset is lost"
@@ -59,7 +59,6 @@ CASES = [
         refs=["#480", "tobymao/sqlglot#8807"],
         compare=TYPES_ONLY,
         sql="select localtimestamp as l, current_timestamp as c",
-        expected=Expected(["#480", "tobymao/sqlglot#8807"], "fakesnow's LOCALTIMESTAMP is a TIMESTAMP_NTZ (8)"),
     ),
     Case(
         id="timestamps.ltz-tz-ntz-casts",
@@ -95,7 +94,6 @@ CASES = [
         description="Result types of NULL cast to each timestamp type",
         refs=["#465"],
         sql="select null::timestamp_ntz, null::timestamp_ltz, null::timestamp_tz",
-        expected=DUPLICATE_NAMES,
         # Expression labels vary; this case checks values/types.
         compare=Compare(names=False),
     ),
@@ -224,7 +222,6 @@ CASES = [
         id="timestamps.to-char-month-name",
         description="TO_CHAR formats an abbreviated month name",
         sql="select to_char('2024-05-09'::date, 'DD Mon YYYY') as value",
-        expected=Expected(["tobymao/sqlglot#8820"], "TO_CHAR's Mon format element isn't translated"),
     ),
     Case(
         id="timestamps.date-to-varchar-default",

@@ -1,7 +1,7 @@
 """How names resolve: quoted and unquoted, in tables, columns, joins, CTEs and aliases."""
 
 from probes import Case, Compare
-from probes.cases._gaps import CASE_INSENSITIVE
+from probes.cases._gaps import ERROR_CODES
 
 MIXED = [
     'create or replace table "IdentMixed" ("Id" int, "Name" varchar)',
@@ -14,14 +14,14 @@ CASES = [
     Case(
         id="identifiers.unquoted-name-lower-case-table",
         description="An unquoted name doesn't find a table created with a quoted lower-case name",
-        refs=["#453"],
+        refs=["#524"],
         setup=['create or replace table "ident_lower" (id int)'],
         sql="select * from ident_lower",
     ),
     Case(
         id="identifiers.quoted-mixed-case-column",
         description="A quoted mixed-case name doesn't find a column created unquoted",
-        refs=["#454"],
+        refs=["#524"],
         setup=["create or replace table ident_upc (entrydate int)"],
         sql='select "EntryDate" from ident_upc',
     ),
@@ -42,6 +42,7 @@ CASES = [
         description="In a join, an unquoted name doesn't find a quoted mixed-case column",
         setup=MIXED,
         sql='select m.id from "IdentMixed" m join ident_plain p on m."Id" = p.id',
+        expected=ERROR_CODES,
     ),
     Case(
         id="identifiers.join-using-quoted-upper-and-unquoted",
@@ -58,7 +59,6 @@ CASES = [
         id="identifiers.cte-quoted-lower-name-unquoted-reference",
         description="An unquoted reference doesn't find a CTE named with a quoted lower-case name",
         sql='with "cte" as (select 1 as x) select x from cte',
-        expected=CASE_INSENSITIVE,
     ),
     Case(
         id="identifiers.cte-quoted-lower-name-quoted-reference",
@@ -96,7 +96,6 @@ CASES = [
         id="identifiers.unquoted-alias-quoted-lower-reference",
         description="A quoted lower-case reference doesn't find an unquoted alias",
         sql='select "t".x from (select 1 as x) t',
-        expected=CASE_INSENSITIVE,
     ),
     Case(
         id="identifiers.result-column-names",

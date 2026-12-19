@@ -96,12 +96,6 @@ CASES = [
             "rollback",
             "select n from txn_t",
         ],
-        expected=Expected(
-            ["#491"],
-            "DDL doesn't commit the open transaction; here it fails because it also writes fakesnow's "
-            "metadata database in that transaction (HTTP 500 in server mode). Upstream, without #469, an "
-            "INT table's DDL succeeds and ROLLBACK then discards the earlier insert",
-        ),
     ),
     Case(
         id="transactions.current-transaction",

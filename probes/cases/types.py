@@ -1,7 +1,7 @@
 """Scalar types: NUMBER precision and scale and how values come back to Python, VARCHAR(n), BOOLEAN, BINARY."""
 
 from probes import Case, Compare, Expected
-from probes.cases._gaps import DECIMAL_NOT_INT, ERROR_CODES, FLOAT_NUMBERS, SERVER_ERROR_PREFIX, SUM_FLOAT
+from probes.cases._gaps import DECIMAL_NOT_INT, ERROR_CODES, FLOAT_NUMBERS
 
 SCALE = Compare(scale=True)
 NUMBERS = [
@@ -14,33 +14,30 @@ CASES = [
     Case(
         id="types.varchar-insert-over-long",
         description="Inserting a string longer than VARCHAR(n) fails",
-        refs=["#473"],
+        refs=["#37"],
         compare=Compare(error_message=True),
         setup=["create or replace table types_vc (v varchar(5))"],
         sql="insert into types_vc values ('abcdef')",
-        expected=SERVER_ERROR_PREFIX,
     ),
     Case(
         id="types.varchar-update-over-long",
         description="Updating to a string longer than VARCHAR(n) fails",
-        refs=["#473"],
+        refs=["#37"],
         compare=Compare(error_message=True),
         setup=["create or replace table types_vc2 (v varchar(5))", "insert into types_vc2 values ('abc')"],
         sql="update types_vc2 set v = 'abcdefg'",
-        expected=SERVER_ERROR_PREFIX,
     ),
     Case(
         id="types.varchar-sized-cast",
         description="Casting a longer string to VARCHAR(n) fails",
-        refs=["#473"],
+        refs=["#37"],
         compare=Compare(error_message=True),
         sql="select 'abcdef'::varchar(5)",
-        expected=SERVER_ERROR_PREFIX,
     ),
     Case(
         id="types.varchar-try-cast-sized",
         description="TRY_CAST of a longer string to VARCHAR(n) is NULL",
-        refs=["#473"],
+        refs=["#37"],
         sql="select try_cast('abcdef' as varchar(5))",
         # Expression labels vary; this case checks values/types.
         compare=Compare(names=False),
@@ -48,9 +45,14 @@ CASES = [
     Case(
         id="types.varchar-number-too-long",
         description="Inserting a number whose text is longer than VARCHAR(n) fails",
-        refs=["#473"],
+        refs=["#37"],
         setup=["create or replace table types_vc3 (v varchar(2))"],
         sql="insert into types_vc3 values (123)",
+        expected=Expected(
+            ["#37"],
+            "fakesnow checks a VARCHAR(n) length only against text, so a number's text, which Snowflake formats "
+            "itself, isn't checked",
+        ),
     ),
     Case(
         id="types.varchar-length-metadata",
@@ -132,7 +134,7 @@ CASES = [
         refs=["#199"],
         compare=SCALE,
         sql="select sum(x) from (select 1 as x)",
-        expected=SUM_FLOAT,
+        expected=DECIMAL_NOT_INT,
     ),
     Case(
         id="types.number-sum-int-column",
@@ -141,7 +143,7 @@ CASES = [
         compare=SCALE,
         setup=NUMBERS,
         sql="select sum(i), sum(b) from types_num",
-        expected=SUM_FLOAT,
+        expected=DECIMAL_NOT_INT,
     ),
     Case(
         id="types.number-sum-decimal-column",
@@ -150,7 +152,6 @@ CASES = [
         compare=SCALE,
         setup=NUMBERS,
         sql="select sum(n) from types_num",
-        expected=SUM_FLOAT,
     ),
     Case(
         id="types.number-avg",

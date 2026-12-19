@@ -16,14 +16,12 @@ CASES = [
         description="Selecting a column that doesn't exist",
         setup=T,
         sql="select no_such_col from errs_t",
-        expected=ERROR_CODES,
     ),
     Case(
         id="errors.missing-column-in-where",
         description="A WHERE clause naming a column that doesn't exist",
         setup=T,
         sql="select x from errs_t where no_such_col = 1",
-        expected=ERROR_CODES,
     ),
     Case(
         id="errors.missing-schema",
@@ -41,13 +39,11 @@ CASES = [
         id="errors.use-missing-schema",
         description="USE SCHEMA of a schema that doesn't exist",
         sql="use schema errs_no_such_schema",
-        expected=ERROR_CODES,
     ),
     Case(
         id="errors.use-missing-database",
         description="USE DATABASE of a database that doesn't exist",
         sql="use database errs_no_such_db",
-        expected=ERROR_CODES,
     ),
     Case(
         id="errors.drop-missing-table",
@@ -64,7 +60,6 @@ CASES = [
         description="CREATE TABLE of a table that exists",
         setup=T,
         sql="create table errs_t (x int)",
-        expected=ERROR_CODES,
     ),
     Case(
         id="errors.syntax",
@@ -88,11 +83,6 @@ CASES = [
         description="Inserting NULL into a NOT NULL column",
         setup=["create or replace table errs_nn (x int not null)"],
         sql="insert into errs_nn values (null)",
-        expected=Expected(
-            ["#483"],
-            "a NOT NULL violation raises DuckDB's ConstraintException, not "
-            "IntegrityError 100072 (HTTP 500 in server mode)",
-        ),
     ),
     Case(
         id="errors.insert-too-many-values",

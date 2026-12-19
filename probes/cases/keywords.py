@@ -16,23 +16,19 @@ WORDS = [
     "MATCH",
 ]  # fmt: skip
 
-# checked against Snowflake 10.38 and the fork's fakesnow, which quotes the names DuckDB reserves (#482): what's
-# left is mostly sqlglot's Snowflake parser (tobymao/sqlglot#8805) and DuckDB generator (tobymao/sqlglot#8804)
-_PARSER = ["#481", "tobymao/sqlglot#8805"]
+# checked against Snowflake 10.44 and the fork's fakesnow on upstream 0.14.2, which quotes the names DuckDB reserves
+# (#482), and its sqlglot 30.41, which parses RETURNING, GLOB, LATERAL, USING, CONCURRENTLY and EXCLUDE as names
+# (tobymao/sqlglot#8805): what's left is mostly where Snowflake refuses a word fakesnow takes
 _GENERATOR = "tobymao/sqlglot#8804"
-_ACCEPTS = "fakesnow refuses it, Snowflake accepts it"
 _REFUSES = ("Snowflake refuses it, fakesnow accepts it", ["#481"])
 _CREATE_ONLY = "Snowflake creates the table, then refuses the name in SELECT"
 _SELECT_ONLY = ("Snowflake refuses it in CREATE TABLE, fakesnow only in the SELECT", ["#481"])
 TABLE_DIFFERS: dict[str, tuple[str, list[str]]] = {
-    **dict.fromkeys(["RETURNING", "GLOB", "CONCURRENTLY"], (_ACCEPTS, _PARSER)),
-    **dict.fromkeys(["LATERAL", "USING"], (f"{_CREATE_ONLY}; fakesnow refuses the CREATE", _PARSER)),
-    "ASOF": (f"{_CREATE_ONLY}; fakesnow accepts both", ["#481"]),
-    **dict.fromkeys(["ROW", "ROWS"], _REFUSES),
+    **dict.fromkeys(["ASOF", "USING"], (f"{_CREATE_ONLY}; fakesnow accepts both", ["#481"])),
+    "ROW": _REFUSES,
 }
 COLUMN_DIFFERS: dict[str, tuple[str, list[str]]] = {
-    **dict.fromkeys(["EXCLUDE", "RETURNING", "GLOB", "LATERAL", "USING"], (_ACCEPTS, _PARSER)),
-    **dict.fromkeys(["TRY_CAST", "DEFAULT", "ROW", "ROWS"], _REFUSES),
+    **dict.fromkeys(["TRY_CAST", "DEFAULT", "ROW"], _REFUSES),
     **dict.fromkeys(["UNION", "SAMPLE"], _SELECT_ONLY),
 }
 
