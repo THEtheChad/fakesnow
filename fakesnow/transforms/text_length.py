@@ -7,8 +7,10 @@ That aborts DuckDB's transaction, where Snowflake fails only the statement, so i
 nothing is checked, see FakeSnowflakeCursor._check_text_lengths.
 
 Only a value that is directly text Snowflake gives exactly as DuckDB does is checked, see is_checked: a string
-literal, a bind parameter of text, or a text column of a table. Anything else, eg: a function's result or a number
-formatted as text, which Snowflake formats differently, isn't checked, so is never rejected where Snowflake wouldn't.
+literal or a bind parameter of text, and a file's own text a load reads. Anything else, eg: a function's result or a
+number formatted as text, which Snowflake formats differently, isn't checked, so is never rejected where Snowflake
+wouldn't. Nor is a column's value: the text stored in it may be DuckDB's for a value Snowflake formats differently, eg:
+'1.0' where Snowflake stores '1'.
 """
 
 from __future__ import annotations
@@ -39,18 +41,6 @@ TEXT_TYPES = (
 
 # a load's values: a CSV file's, which its error shows differently, or another file's, eg: Parquet's
 Load = Literal["csv", "file"]
-
-# A table's columns in order, each with whether it's declared as text, when the table, as a statement names it,
-# is a stored table, else None, eg: for a view
-StoredColumns = Callable[[exp.Table], list[tuple[str, bool]] | None]
-
-# the statement arg a MERGE's parts keep its USING source in, as Snowflake SQL, see transforms.merge
-MERGE_SOURCE = "merge_source"
-# the table those parts read the source's rows from
-_MERGE_CANDIDATES = "merge_candidates"
-
-# the args a table read directly may have
-DIRECT_TABLE_ARGS = ("this", "db", "catalog", "alias", "joins")
 
 # Snowflake's errors, keyed by the errno the failed check carries
 _LOAD_ERRNOS = {"csv": "100074/csv", "file": "100074"}
@@ -104,7 +94,6 @@ def check_insert(
     table: str | None,
     lengths: Mapping[str, tuple[str, int]],
     columns: Callable[[], list[tuple[str, str | None]]],
-    stored_columns: StoredColumns,
     *,
     load: Load | None = None,
     strings: bool = False,
@@ -155,7 +144,7 @@ def check_insert(
         def checked_value(value: Expr) -> bool:
             if len(rows) > 1:
                 return isinstance(value, exp.Null) or (isinstance(value, exp.Literal) and value.is_string)
-            return is_checked(value, stored_columns)
+            return is_checked(value)
 
         checked = [
             (i, limit)
@@ -166,7 +155,7 @@ def check_insert(
             )
         ]
     elif not load:
-        texts = _select_texts(source, stored_columns)
+        texts = _select_texts(source)
         checked = [(i, limit) for i, limit in checked if texts(i)]
     if not checked:
         return expression
@@ -208,7 +197,6 @@ def check_update(
     table: str,
     lengths: Mapping[str, tuple[str, int]],
     columns: Callable[[], list[tuple[str, str | None]]],
-    stored_columns: StoredColumns,
 ) -> exp.Update:
     """Check the strings an UPDATE sets in the target's columns with a length, when they're checked values."""
     for eq in expression.expressions:
@@ -220,14 +208,14 @@ def check_update(
             if (default := dict(columns()).get(column)) is None:
                 continue
             value = sqlglot.parse_one(default, read="duckdb")
-        if is_checked(value, stored_columns):
+        if is_checked(value):
             eq.set("expression", _check_value(value, size, dml_error(table, column)) or value)
         elif value is not eq.expression:
             eq.set("expression", value)
     return expression
 
 
-def checked_outputs(select: exp.Select, width: int, stored_columns: StoredColumns) -> list[tuple[int, int, Expr]]:
+def checked_outputs(select: exp.Select, width: int) -> list[tuple[int, int, Expr]]:
     """The output columns of a SELECT, of `width` columns, whose item is directly a sized text cast of a checked value,
     see is_checked, by position, with their lengths and items.
 
@@ -250,7 +238,7 @@ def checked_outputs(select: exp.Select, width: int, stored_columns: StoredColumn
             type(value) is exp.Cast
             and (size := _checked_length(value))
             and not isinstance(value.this, exp.Placeholder)
-            and is_checked(value.this, stored_columns)
+            and is_checked(value.this)
         ):
             outputs.append((position, size, item))
     return outputs
@@ -279,100 +267,20 @@ def wrap_checks(
     return exp.select(*items).from_(exp.Subquery(this=query, alias=alias))
 
 
-def is_checked(value: Expr, stored_columns: StoredColumns) -> bool:
+def is_checked(value: Expr) -> bool:
     """Whether a value is one whose length is checked: text Snowflake gives exactly as DuckDB does.
 
-    That's only a string literal, NULL, a bind parameter (whose type the check also tests), or, aliased or not, a
-    column declared as text of a stored table the same SELECT or UPDATE reads directly. Nothing else is: no
-    function, operator or cast, nor a column read through a CTE, derived table or set operation.
+    That's only a string literal, NULL or a bind parameter, whose type the check also tests, aliased or not. Nothing
+    else is: no function, operator, cast or column.
     """
     if isinstance(value, exp.Alias):
         value = value.this
     if isinstance(value, exp.Literal):
         return value.is_string
-    if isinstance(value, (exp.Null, exp.Placeholder)):
-        return True
-    return isinstance(value, exp.Column) and _is_stored_text_column(value, stored_columns)
+    return isinstance(value, (exp.Null, exp.Placeholder))
 
 
-def _is_stored_text_column(column: exp.Column, stored_columns: StoredColumns) -> bool:
-    if any(column.args.get(arg) for arg in ("db", "catalog")) or not isinstance(column.this, exp.Identifier):
-        return False
-    if not (scope := column.find_ancestor(exp.Select, exp.Update)) or (tables := _direct_tables(scope)) is None:
-        return False
-    name = fold_ascii(column.name)
-    if isinstance(scope, exp.Select) and not column.table:
-        own = _projection_of(column, scope)
-        if any(p is not own and isinstance(p, exp.Alias) and fold_ascii(p.alias) == name for p in scope.expressions):
-            # it may be another select item's alias, which Snowflake reads in the same SELECT
-            return False
-    if column.table:
-        candidates = [t for t in tables if fold_ascii(t.alias_or_name) == fold_ascii(column.table)]
-        columns = _table_columns(candidates[0], scope, stored_columns) if len(candidates) == 1 else None
-    elif len(tables) == 1:
-        columns = _table_columns(tables[0], scope, stored_columns)
-    else:
-        # of several tables, only one that has the column by its exact name, where they're all stored ones
-        every = [_table_columns(table, scope, stored_columns) for table in tables]
-        having = [cols for cols in every if cols is not None and any(fold_ascii(n) == name for n, _ in cols)]
-        if any(cols is None for cols in every) or len(having) != 1:
-            return False
-        columns = [(n, text) for n, text in having[0] if n == column.name]
-    return columns is not None and any(fold_ascii(n) == name and text for n, text in columns)
-
-
-def _table_columns(table: exp.Table, scope: Expr, stored_columns: StoredColumns) -> list[tuple[str, bool]] | None:
-    """A stored table's columns, with whether each is text, for a table a statement reads directly."""
-    if _cte_named(scope, table.name):
-        return None
-    if fold_ascii(table.name) == _MERGE_CANDIDATES and (merged := scope.root().args.get(MERGE_SOURCE)):
-        # a MERGE's part reads its source's rows from the table it copied them to, as stored when that's a table
-        source = sqlglot.parse_one(f"SELECT * FROM {merged}", read="snowflake").args["from_"].this
-        if not (isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)):
-            return None
-        if any(v for arg, v in source.args.items() if arg not in DIRECT_TABLE_ARGS or arg == "joins"):
-            return None
-        if source.args.get("alias") and source.args["alias"].columns:
-            return None
-        table = source
-    return stored_columns(table)
-
-
-def _direct_tables(scope: exp.Select | exp.Update) -> list[exp.Table] | None:
-    """The tables a SELECT or UPDATE reads directly, None when it reads anything else."""
-    if any(scope.args.get(arg) for arg in ("laterals", "pivots")):
-        return None
-    nodes = [scope.this] if isinstance(scope, exp.Update) else []
-    if from_ := scope.args.get("from_"):
-        nodes.append(from_.this)
-    nodes += [join.this for join in scope.args.get("joins") or []]
-    tables: list[exp.Table] = []
-    while nodes:
-        node = nodes.pop(0)
-        if not (
-            isinstance(node, exp.Table)
-            and isinstance(node.this, exp.Identifier)
-            and not any(v for arg, v in node.args.items() if arg not in DIRECT_TABLE_ARGS)
-            and not (node.args.get("alias") and node.args["alias"].columns)
-        ):
-            return None
-        # a join can hang off a table, eg: in UPDATE ... FROM a JOIN b
-        nodes += [join.this for join in node.args.get("joins") or []]
-        tables.append(node)
-    return tables
-
-
-def _cte_named(node: Expr, name: str) -> bool:
-    """Whether a CTE of the name is defined in the node or any around it."""
-    return any(
-        fold_ascii(cte.alias) == fold_ascii(name)
-        for scope in [node, *_ancestors(node)]
-        if isinstance(with_ := scope.args.get("with_"), exp.With)
-        for cte in with_.expressions
-    )
-
-
-def _select_texts(query: Expr, stored_columns: StoredColumns) -> Callable[[int], bool]:
+def _select_texts(query: Expr) -> Callable[[int], bool]:
     """Whether an INSERT's single plain SELECT's item at each position is checked, see is_checked."""
     if isinstance(query, exp.Subquery) and not any(v for arg, v in query.args.items() if arg != "this"):
         query = query.this
@@ -380,41 +288,10 @@ def _select_texts(query: Expr, stored_columns: StoredColumns) -> Callable[[int],
         return lambda _: False
     projections = query.expressions
     if any(p.is_star for p in projections):
-        # only a star alone, plain or qualified by the one table read directly, whose columns are its own in order
-        tables = _direct_tables(query)
-        star = projections[0]
-        qualifier = star.table if isinstance(star, exp.Column) else None
-        if isinstance(star, exp.Column) and not any(star.args.get(arg) for arg in ("db", "catalog")):
-            star = star.this
-        if not (
-            len(projections) == 1
-            and isinstance(star, exp.Star)
-            and not any(star.args.values())
-            and tables is not None
-            and len(tables) == 1
-            and (not qualifier or fold_ascii(qualifier) == fold_ascii(tables[0].alias_or_name))
-            and not _cte_named(query, tables[0].name)
-            and fold_ascii(tables[0].name) != _MERGE_CANDIDATES
-            and (columns := stored_columns(tables[0])) is not None
-        ):
-            return lambda _: False
-        return lambda i: i < len(columns) and columns[i][1]
-    texts = [is_checked(p, stored_columns) for p in projections]
+        # a star's columns are a table's, which aren't checked, and the items after it have no known position
+        return lambda _: False
+    texts = [is_checked(p) for p in projections]
     return lambda i: i < len(texts) and texts[i]
-
-
-def _projection_of(node: Expr, select: exp.Select) -> Expr | None:
-    """The item of the SELECT's select list the node is in."""
-    return next((p for p in select.expressions if node is p or p in _ancestors(node)), None)
-
-
-def _ancestors(node: Expr) -> list[Expr]:
-    parents: list[Expr] = []
-    parent = node.parent
-    while parent is not None:
-        parents.append(parent)
-        parent = parent.parent
-    return parents
 
 
 def error(e: duckdb.InvalidInputException) -> snowflake.connector.errors.ProgrammingError | None:

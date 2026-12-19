@@ -148,37 +148,6 @@ class SessionCatalog:
         """
         return {fold_ascii(name): (name, size) for name, size in self._store.text_lengths(target, cache=cache).items()}
 
-    def stored_columns(
-        self, table: exp.Table, current_database: str | None, current_schema: str | None
-    ) -> list[tuple[str, bool]] | None:
-        """A table's columns in order, each with whether it's declared as text, when the table a statement reads,
-        before or after binding, is a table, not a view or anything else."""
-        catalog, db = table.args.get("catalog"), table.args.get("db")
-        resolved: ResolvedTable | None
-        if (
-            isinstance(catalog, exp.Identifier)
-            and isinstance(db, exp.Identifier)
-            and fold_ascii(catalog.name) == TEMP_CATALOG
-            and fold_ascii(db.name) == TEMP_SCHEMA
-        ):
-            # bound to a temporary table's physical name
-            resolved = next(
-                (
-                    t
-                    for t in self._store.live_temp_tables().values()
-                    if fold_ascii(t.physical_name) == fold_ascii(table.name)
-                ),
-                None,
-            )
-        else:
-            resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
-        if isinstance(resolved, TempTable):
-            if resolved.kind != "TABLE":
-                return None
-        elif resolved is None or self._store.permanent_relation_kind(*resolved.logical_name) != "TABLE":
-            return None
-        return self._store.column_text_types(resolved)
-
     def column_defaults(self, target: ResolvedTable) -> list[tuple[str, str | None]]:
         """A resolved table's columns in order, exactly as stored, each with its DEFAULT as DuckDB SQL."""
         return self._store.column_defaults(target)
@@ -1306,21 +1275,27 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
 
 
 def _concatenated_length(node: Expr) -> int | None:
-    """The length Snowflake gives a concatenation, with || or CONCAT, of sized text casts and string literals: its
-    parts' lengths together, each literal at least 1, eg: VARCHAR(5) for 'ab'::VARCHAR(2) || 'cde', and VARCHAR(2)
-    for 'a'::VARCHAR(1) || '', as checked on Snowflake 10.44. None for any other part, which Snowflake may size
-    differently, or a length as long as the default, which Snowflake gives the default and isn't checked.
+    """The length Snowflake gives a concatenation, with ||, CONCAT or CONCAT_WS, of sized text casts and string
+    literals, as checked on Snowflake 10.44: its parts' lengths together, each literal at least 1, and CONCAT_WS's
+    separator's between each two parts, eg: VARCHAR(5) for 'ab'::VARCHAR(2) || 'cde', VARCHAR(2) for
+    'a'::VARCHAR(1) || '', and VARCHAR(12) for CONCAT_WS('---', three VARCHAR(2)s). None for any other part, which
+    Snowflake may size differently, or a length as long as the default, which Snowflake gives the default and isn't
+    checked.
     """
     while isinstance(node, exp.Paren):
         node = node.this
-    if type(node) is exp.Cast:
+    if isinstance(node, exp.Cast) and type(node) in (exp.Cast, exp.TryCast):
         size = text_length.declared_length(node.to)
     elif isinstance(node, exp.Literal) and node.is_string:
         size = max(len(node.this), 1)
-    elif type(node) in (exp.DPipe, exp.Concat):
-        # exactly these, not a subclass such as CONCAT_WS, which adds its separator between parts
-        parts = [node.this, node.expression] if isinstance(node, exp.DPipe) else node.expressions
-        sizes = [_concatenated_length(part) for part in parts]
+    elif type(node) in (exp.DPipe, exp.Concat, exp.ConcatWs):
+        parts = [node.this, node.expression] if isinstance(node, exp.DPipe) else list(node.expressions)
+        separators = 0
+        if isinstance(node, exp.ConcatWs):
+            separator, *parts = parts
+            separators = len(parts) - 1
+            parts += [separator] * separators
+        sizes = [_concatenated_length(part) for part in parts] if parts else [None]
         size = None if None in sizes else sum(s for s in sizes if s is not None)
     else:
         size = None

@@ -346,11 +346,6 @@ class TableMetadataStore:
         ).fetchall()
         return rows[0][0] if rows else None
 
-    def column_text_types(self, table: ResolvedTable) -> list[tuple[str, bool]]:
-        """A table's columns in order, each with whether it's text: DuckDB's VARCHAR is only ever Snowflake's text."""
-        rows = self._duck_conn.execute(f"DESCRIBE {table.duckdb_table_sql()}").fetchall()
-        return [(name, type_ == "VARCHAR") for name, type_, *_ in rows]
-
     def column_defaults(self, table: ResolvedTable) -> list[tuple[str, str | None]]:
         """A table's columns in order, each with its DEFAULT as DuckDB SQL, without reading every table's columns."""
         rows = self._duck_conn.execute(f"DESCRIBE {table.duckdb_table_sql()}").fetchall()

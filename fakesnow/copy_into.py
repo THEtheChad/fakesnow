@@ -102,6 +102,17 @@ def copy_into(
     transformed = isinstance(expr.args["files"][0], exp.Subquery)
     lengths = {} if transformed or not check_lengths else catalog.text_lengths(target, cache=False)
     columns = functools.cache(lambda: catalog.column_defaults(target))
+    if (
+        lengths
+        and isinstance(cparams.file_format, ReadCSV)
+        and any(
+            "'" in text
+            for text in [*(cparams.file_format.null_if or []), cparams.file_format.quote or "", cparams.file_format.sep]
+        )
+    ):
+        # upstream's read_csv escapes a single quote in these twice, eg: NULL_IF = ('o''clock') matches o''clock, so a
+        # field Snowflake loads as NULL is read as text: the load isn't checked
+        lengths = {}
     if lengths and isinstance(cparams.file_format, ReadCSV):
         # Snowflake counts a CSV field's own text, which DuckDB would read as, eg: a number, so read it as text
         listed = expr.this.expressions if isinstance(expr.this, exp.Schema) else []
@@ -127,7 +138,7 @@ def copy_into(
         for insert in inserts:
             assert isinstance(insert, exp.Insert)
             # a load's values are all the file's own text, see check_insert
-            text_length.check_insert(insert, None, lengths, columns, lambda _: None, load=load)
+            text_length.check_insert(insert, None, lengths, columns, load=load)
 
     histories: list[LoadHistoryRecord] = []
     load_time = datetime.datetime.now(datetime.UTC).isoformat()

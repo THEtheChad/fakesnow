@@ -13,11 +13,20 @@ import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
 from snowflake.connector.errors import ProgrammingError
 
-# Snowflake rejects these too, but only a value that's directly a string literal, a bind parameter or a stored text
-# column is checked, see fakesnow.transforms.text_length.is_checked
+# Snowflake rejects these too, but only a value that's directly a string literal or a bind parameter is checked, see
+# fakesnow.transforms.text_length.is_checked
 NOT_CHECKED = pytest.mark.xfail(
     raises=pytest.fail.Exception,
     reason="only a string literal, bind parameter or stored text column is checked, not an expression",
+    strict=True,
+)
+
+
+# Snowflake rejects these too, but a value read from a column isn't checked: the text stored in it may be DuckDB's for a
+# value Snowflake formats differently, eg: '1.0' where Snowflake stores '1'
+COLUMN_NOT_CHECKED = pytest.mark.xfail(
+    raises=pytest.fail.Exception,
+    reason="a value read from a column isn't checked, as the text stored in it may be DuckDB's",
     strict=True,
 )
 
@@ -54,7 +63,7 @@ def test_insert_writes_no_rows(cur: snowflake.connector.cursor.SnowflakeCursor):
     "value",
     [
         "'abcdef'",
-        "other",
+        pytest.param("other", marks=COLUMN_NOT_CHECKED),
         pytest.param("name || 'def'", marks=NOT_CHECKED),
     ],
 )
@@ -176,9 +185,9 @@ def test_of_dropped_table(cur: snowflake.connector.cursor.SnowflakeCursor):
     [
         "select 'abcdef'",
         "select 'abcdef' as v",
-        "select v from source",
-        "select s.v as w from source s",
-        "select * from source",
+        pytest.param("select v from source", marks=COLUMN_NOT_CHECKED),
+        pytest.param("select s.v as w from source s", marks=COLUMN_NOT_CHECKED),
+        pytest.param("select * from source", marks=COLUMN_NOT_CHECKED),
         pytest.param("select 'abc' union all select 'abcdef'", marks=NOT_CHECKED),
         pytest.param("with src as (select 'abcdef' as name) select name from src", marks=NOT_CHECKED),
         pytest.param("select v from (select v from source)", marks=NOT_CHECKED),
@@ -390,8 +399,8 @@ def test_cast_to_varchar_number_back(cur: snowflake.connector.cursor.SnowflakeCu
 @pytest.mark.parametrize(
     ("query", "value"),
     [
-        ("select v::varchar(3) from source", "abcd"),
-        ("select s.v::varchar(3) as x from source s", "abcd"),
+        pytest.param("select v::varchar(3) from source", "abcd", marks=COLUMN_NOT_CHECKED),
+        pytest.param("select s.v::varchar(3) as x from source s", "abcd", marks=COLUMN_NOT_CHECKED),
         pytest.param("select upper('abcdef')::varchar(3)", "ABCDEF", marks=NOT_CHECKED),
         pytest.param("select substr('abcdef', 1, 4)::varchar(3)", "abcd", marks=NOT_CHECKED),
         pytest.param("select ('ab' || 'cd')::varchar(3)", "abcd", marks=NOT_CHECKED),
@@ -405,7 +414,7 @@ def test_cast_to_varchar_number_back(cur: snowflake.connector.cursor.SnowflakeCu
     ],
 )
 def test_cast_text(cur: snowflake.connector.cursor.SnowflakeCursor, query: str, value: str):
-    # a stored text column is checked, an expression isn't
+    # a sized cast of a string literal is checked, of a column or any other expression isn't
     cur.execute("create table source (v varchar, n number(5, 1))")
     cur.execute("insert into source values ('abcd', 100.0)")
     with pytest.raises(ProgrammingError) as excinfo:
@@ -826,6 +835,7 @@ def test_insert_overwrite_writes_nothing(cur: snowflake.connector.cursor.Snowfla
     assert cur.fetchall() == [(1, "a")]
 
 
+@COLUMN_NOT_CHECKED
 def test_merge(conn: snowflake.connector.SnowflakeConnection):
     *_, cur = conn.execute_string(
         """
@@ -852,7 +862,7 @@ def test_merge(conn: snowflake.connector.SnowflakeConnection):
 @pytest.mark.parametrize(
     "source",
     [
-        "source",
+        pytest.param("source", marks=COLUMN_NOT_CHECKED),
         pytest.param("(select 1 id, 'b' val union all select 2, 'abcd')", marks=NOT_CHECKED),
     ],
 )
@@ -915,9 +925,9 @@ def test_merge_insert_columns(
 @pytest.mark.parametrize(
     "insertion",
     [
-        "(val, id) VALUES (t2.val, t2.id)",
-        "(extra, id, val) VALUES ('unlimited', t2.id, t2.val)",
-        "VALUES (t2.id, t2.val, 'unlimited')",
+        pytest.param("(val, id) VALUES (t2.val, t2.id)", marks=COLUMN_NOT_CHECKED),
+        pytest.param("(extra, id, val) VALUES ('unlimited', t2.id, t2.val)", marks=COLUMN_NOT_CHECKED),
+        pytest.param("VALUES (t2.id, t2.val, 'unlimited')", marks=COLUMN_NOT_CHECKED),
     ],
 )
 def test_merge_insert_column_mapping(conn: snowflake.connector.SnowflakeConnection, insertion: str):
@@ -1009,9 +1019,15 @@ def test_temporary_table_keeps_permanent_length(cur: snowflake.connector.cursor.
     [
         "insert into {table} values (2, 'abc')",
         "update {table} set name = 'abc'",
-        "merge into {table} t using source s on t.id = s.id "
-        "when not matched then insert (id, name) values (s.id, s.name)",
-        "merge into {table} t using source s on t.id = s.id when matched then update set name = s.name",
+        pytest.param(
+            "merge into {table} t using source s on t.id = s.id "
+            "when not matched then insert (id, name) values (s.id, s.name)",
+            marks=COLUMN_NOT_CHECKED,
+        ),
+        pytest.param(
+            "merge into {table} t using source s on t.id = s.id when matched then update set name = s.name",
+            marks=COLUMN_NOT_CHECKED,
+        ),
     ],
 )
 def test_temporary_table_writes(cur: snowflake.connector.cursor.SnowflakeCursor, table: str, statement: str):
@@ -1221,7 +1237,6 @@ def test_sqlglot_arg_names():
     from sqlglot import exp
 
     from fakesnow.session_catalog import CTAS_SOURCE_SELECT_ARGS, CTAS_SOURCE_TABLE_ARGS
-    from fakesnow.transforms.text_length import DIRECT_TABLE_ARGS
 
     assert set(CTAS_SOURCE_SELECT_ARGS) <= set(exp.Select.arg_types)
     assert set(CTAS_SOURCE_TABLE_ARGS) <= set(exp.Table.arg_types)
@@ -1231,7 +1246,6 @@ def test_sqlglot_arg_names():
     assert {"this", "table", "db", "catalog"} <= set(exp.Column.arg_types)
     assert {"from_", "with_"} <= set(exp.Update.arg_types)
     assert {"joins", "laterals", "pivots", "alias"} <= set(exp.Table.arg_types)
-    assert set(DIRECT_TABLE_ARGS) <= set(exp.Table.arg_types)
     assert {"alias", "columns"} <= set(exp.CTE.arg_types) | set(exp.TableAlias.arg_types)
     assert {"expressions"} <= set(exp.With.arg_types)
 
@@ -1570,21 +1584,33 @@ REVIEW34_REPROS = [
     pytest.param("select case when false then cast('abcd' as varchar(3)) else 'a' end", [("a",)], id="case-false"),
     pytest.param("select iff(false, cast('abcd' as varchar(3)), 'a')", [("a",)], id="iff-false"),
     # an unqualified column of the one table, of several, that has it
-    pytest.param("update dst set w = v from long_src where dst.id = long_src.id", 100078, id="update-from"),
     pytest.param(
-        "insert into dst select v, long_src.id from long_src join dst on long_src.id = dst.id", 100078, id="insert-join"
+        "update dst set w = v from long_src where dst.id = long_src.id",
+        100078,
+        id="update-from",
+        marks=COLUMN_NOT_CHECKED,
     ),
-    pytest.param("insert into dst2 select long_src.* from long_src", 100078, id="qualified-star"),
+    pytest.param(
+        "insert into dst select v, long_src.id from long_src join dst on long_src.id = dst.id",
+        100078,
+        id="insert-join",
+        marks=COLUMN_NOT_CHECKED,
+    ),
+    pytest.param(
+        "insert into dst2 select long_src.* from long_src", 100078, id="qualified-star", marks=COLUMN_NOT_CHECKED
+    ),
     pytest.param(
         "merge into dst using long_src on dst.id = long_src.id when matched then update set w = v",
         100078,
         id="merge-unqualified",
+        marks=COLUMN_NOT_CHECKED,
     ),
     pytest.param(
         "merge into dst using long_src on dst.id = long_src.id when matched then update set w = long_src.v "
         "when not matched then insert (w, id) values (long_src.v, long_src.id)",
         100078,
         id="merge-qualified",
+        marks=COLUMN_NOT_CHECKED,
     ),
 ]
 
@@ -1819,10 +1845,20 @@ WRAP_REPROS = [
         [("d", 1), ("c", 2), ("b", 3), ("a", 4)],
         id="window",
     ),
-    pytest.param("select v::varchar(3) as x from long_src group by v::varchar(3)", 100078, id="group-by-too-long"),
-    pytest.param("select v::varchar(3) as a, a from long_src", 100078, id="alias-reference-too-long"),
     pytest.param(
-        "select v::varchar(3) as x, row_number() over (order by id) from long_src", 100078, id="window-too-long"
+        "select v::varchar(3) as x from long_src group by v::varchar(3)",
+        100078,
+        id="group-by-too-long",
+        marks=COLUMN_NOT_CHECKED,
+    ),
+    pytest.param(
+        "select v::varchar(3) as a, a from long_src", 100078, id="alias-reference-too-long", marks=COLUMN_NOT_CHECKED
+    ),
+    pytest.param(
+        "select v::varchar(3) as x, row_number() over (order by id) from long_src",
+        100078,
+        id="window-too-long",
+        marks=COLUMN_NOT_CHECKED,
     ),
 ]
 
@@ -1868,6 +1904,7 @@ def test_create_table_as_checked_from_outside(cur: snowflake.connector.cursor.Sn
     assert (cur.fetchone() or (0,))[0] > 0
 
 
+@COLUMN_NOT_CHECKED
 def test_create_table_as_checked_from_outside_too_long(cur: snowflake.connector.cursor.SnowflakeCursor):
     # a CTAS of only a select list over its tables reports the cast as a failed write
     for setup in WRAP_SETUP:
@@ -1894,6 +1931,7 @@ def test_create_table_as_group_by_too_long(cur: snowflake.connector.cursor.Snowf
     assert message(excinfo.value) == "100078 (22000): String 'abcdef' is too long and would be truncated"
 
 
+@COLUMN_NOT_CHECKED
 def test_insert_select_alias_reference(cur: snowflake.connector.cursor.SnowflakeCursor):
     # an INSERT's SELECT is checked from outside too
     for setup in WRAP_SETUP:
@@ -2188,6 +2226,15 @@ def test_copy_into_csv_escape(cur: snowflake.connector.cursor.SnowflakeCursor):
         ("concat('a'::varchar(1), 'é🎈')", "VARCHAR(3)", "abcd"),
         ("concat('a'::varchar(1) || 'bc', 'd'::char(2))", "VARCHAR(5)", "abcdef"),
         ("'a'::varchar(1) || null::varchar(3)", "VARCHAR(4)", "abcde"),
+        # CONCAT_WS's separator is counted between each two parts, and TRY_CAST as its type
+        ("concat_ws('---', 'ab'::varchar(2), 'cd'::varchar(2), 'ef'::varchar(2))", "VARCHAR(12)", "abcdefghijklm"),
+        ("concat_ws(',', 'ab'::varchar(2))", "VARCHAR(2)", "abc"),
+        ("concat_ws('', 'ab'::varchar(2), 'cd'::varchar(2))", "VARCHAR(5)", "abcdef"),
+        ("concat_ws('--', 'ab'::varchar(2), 'xyz')", "VARCHAR(7)", "abcdefgh"),
+        ("concat_ws(',', try_cast('ab' as varchar(2)), 'c'::varchar(3))", "VARCHAR(6)", "abcdefg"),
+        ("concat(try_cast('ab' as varchar(2)))", "VARCHAR(2)", "abc"),
+        ("concat(try_cast('ab' as varchar(2)), 'c'::varchar(1))", "VARCHAR(3)", "abcd"),
+        ("try_cast('ab' as varchar(2)) || 'cd'", "VARCHAR(4)", "abcde"),
         ("concat('a'::varchar(10000000), 'b'::varchar(6777215))", "VARCHAR(16777215)", None),
         # as long as the default or longer is the default, which isn't checked
         ("concat('a'::varchar(10000000), 'b'::varchar(6777216))", "VARCHAR(16777216)", None),
@@ -2314,16 +2361,36 @@ def test_write_pandas_skip_file_in_chunks(conn: snowflake.connector.SnowflakeCon
 
 
 @pytest.mark.parametrize(
-    ("expression", "value"),
+    "statements",
     [
-        # Snowflake describes these VARCHAR(12) and VARCHAR(2), fakesnow with the default length, as it doesn't size
-        # CONCAT_WS, which puts its separator between the parts
-        ("concat_ws('---', 'ab'::varchar(2), 'cd'::varchar(2), 'ef'::varchar(2))", "ab---cd---ef"),
-        ("concat_ws(',', 'ab'::varchar(2))", "ab"),
+        ["create table dst as select src.* from src", "update dst set v = v", "insert into dst select v from src"],
+        ["create table dst as select v as v from src", "insert into dst select v from dst"],
+        ["create table dst as select (1.0::float)::varchar(1) as v", "update dst set v = v"],
+        ["create table dst (v varchar(2))", "insert into dst select v from src"],
     ],
 )
-def test_create_table_as_concat_ws(cur: snowflake.connector.cursor.SnowflakeCursor, expression: str, value: str):
-    cur.execute(f"create table example as select {expression} as v")
-    cur.execute(f"insert into example values ('{value}')")
-    cur.execute("select count(*) from example where v = %s", (value,))
-    assert cur.fetchall() == [(2,)]
+def test_column_of_text_duckdb_formats_longer(cur: snowflake.connector.cursor.SnowflakeCursor, statements: list[str]):
+    # Snowflake stores 1.0::float as '1', fakesnow as DuckDB's '1.0', so a column's text isn't checked, which would
+    # reject it where Snowflake doesn't
+    cur.execute("create table src (v varchar(1))")
+    cur.execute("insert into src select 1.0::float")
+    for statement in statements:
+        cur.execute(statement)
+    cur.execute("select count(*) from dst")
+    assert cur.fetchall()[0][0] > 0
+
+
+@pytest.mark.xfail(
+    raises=AssertionError,
+    reason="upstream's read_csv escapes a single quote in NULL_IF twice, so o'clock isn't NULL",
+    strict=True,
+)
+def test_copy_into_csv_null_if_with_a_single_quote(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # a field NULL_IF makes NULL is never checked as text: the load isn't checked at all where upstream can't read the
+    # options exactly
+    cur.execute("create table example (v varchar(2))")
+    cur.execute("create stage varchar_length_null_if")
+    _put(cur, "varchar_length_null_if", {"null.csv": "o'clock\n"})
+    cur.execute("copy into example from @varchar_length_null_if file_format=(type=csv null_if=('o''clock'))")
+    cur.execute("select * from example")
+    assert cur.fetchall() == [(None,)]

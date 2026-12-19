@@ -542,14 +542,6 @@ class FakeSnowflakeCursor:
             # a DESCRIBE reads no values, and a view keeps the definition it was created with
             return expression, None
 
-        tables: dict[str, list[tuple[str, bool]] | None] = {}
-
-        def stored(table: exp.Table) -> list[tuple[str, bool]] | None:
-            # a stored table's columns, and which are text, looked up once for each table the statement names
-            if (key := table.sql(dialect="duckdb")) not in tables:
-                tables[key] = self._conn.catalog.stored_columns(table, self._conn._database, self._conn._logical_schema)
-            return tables[key]
-
         # A failed check aborts DuckDB's transaction, where Snowflake fails only the statement and the transaction
         # goes on, so in one the session has open nothing is checked, as upstream checks nothing. A check decided
         # before DuckDB binds the statement could hide the error binding it gives, eg: an unknown column's.
@@ -566,9 +558,9 @@ class FakeSnowflakeCursor:
                 table = text_length.table_name(written)
                 columns = functools.cache(lambda: catalog.column_defaults(target))
                 if isinstance(expression, exp.Insert):
-                    text_length.check_insert(expression, table, lengths, columns, stored)
+                    text_length.check_insert(expression, table, lengths, columns)
                 else:
-                    text_length.check_update(expression, table, lengths, columns, stored)
+                    text_length.check_update(expression, table, lengths, columns)
 
         if (
             written
@@ -584,7 +576,7 @@ class FakeSnowflakeCursor:
                 # eg: as rows are grouped, filtered or windowed, which isn't modelled, so isn't checked
                 and not any(value for arg, value in select.args.items() if arg not in ("expressions", "from_"))
                 and not any(item.find(exp.Window) for item in select.expressions)
-                and text_length.checked_outputs(select, 0, stored)
+                and text_length.checked_outputs(select, 0)
             ):
                 return expression, None
             # Snowflake names the new table qualified with the current database and schema
@@ -597,7 +589,7 @@ class FakeSnowflakeCursor:
                 # only an aliased column, named as Snowflake names it in the error
                 checks = {
                     position: (size, text_length.dml_error(table, item.alias))
-                    for position, size, item in text_length.checked_outputs(select, len(names), stored)
+                    for position, size, item in text_length.checked_outputs(select, len(names))
                     if isinstance(item, exp.Alias)
                 }
                 if checks:
@@ -605,14 +597,12 @@ class FakeSnowflakeCursor:
                     expression.set("expression", text_length.wrap_checks(select, len(names), checks, names))
             return expression, None
 
-        if not (isinstance(expression, exp.Select) and text_length.checked_outputs(expression, 0, stored)):
+        if not (isinstance(expression, exp.Select) and text_length.checked_outputs(expression, 0)):
             # only a query's own result columns that are sized casts are checked
             return expression, None
         if not (names := self._result_names(expression, params)):
             return expression, None
-        checks = {
-            position: (size, "") for position, size, _ in text_length.checked_outputs(expression, len(names), stored)
-        }
+        checks = {position: (size, "") for position, size, _ in text_length.checked_outputs(expression, len(names))}
         # the query is checked from outside, unchanged, and its result takes the names it has
         return text_length.wrap_checks(expression, len(names), checks), names
 
