@@ -17,7 +17,7 @@ from snowflake.connector.errors import ProgrammingError
 # fakesnow.transforms.text_length.is_checked
 NOT_CHECKED = pytest.mark.xfail(
     raises=pytest.fail.Exception,
-    reason="only a string literal, bind parameter or stored text column is checked, not an expression",
+    reason="only a string literal or bind parameter is checked, not an expression",
     strict=True,
 )
 
