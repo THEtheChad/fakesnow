@@ -136,8 +136,6 @@ class FakeSnowflakeCursor:
         self._prefetch_hook: Callable[[], None] | None = None
         # in the transaction _statement_transaction runs a statement in
         self._in_statement_transaction = False
-        # whether the statement running is one of several a statement is split into, eg: MERGE's
-        self._statement_split = False
 
     def __enter__(self) -> Self:
         return self
@@ -315,7 +313,6 @@ class FakeSnowflakeCursor:
             expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False)
 
             statements = self._transform_explode(expression)
-            self._statement_split = len(statements) > 1
             # Snowflake writes all of a MERGE, INSERT OVERWRITE or COPY INTO, or nothing when it fails
             atomic = isinstance(expression, exp.Copy) or (
                 len(statements) > 1 and isinstance(expression, (exp.Merge, exp.Insert))
@@ -553,16 +550,11 @@ class FakeSnowflakeCursor:
                 tables[key] = self._conn.catalog.stored_columns(table, self._conn._database, self._conn._logical_schema)
             return tables[key]
 
-        # A failed check aborts DuckDB's transaction, so in one the session has open, where Snowflake fails only the
-        # statement and the transaction goes on, only what Python can decide is checked, see python_check: a
-        # single INSERT ... VALUES's string literals and binds, and a SELECT of constants' sized casts.
-        in_transaction = self._conn._in_transaction or (
+        # A failed check aborts DuckDB's transaction, where Snowflake fails only the statement and the transaction
+        # goes on, so in one the session has open nothing is checked, as upstream checks nothing. A check decided
+        # before DuckDB binds the statement could hide the error binding it gives, eg: an unknown column's.
+        if self._conn._in_transaction or (
             not self._conn._autocommit and isinstance(expression, (exp.Insert, exp.Update, exp.Delete, exp.Merge))
-        )
-        if in_transaction and (
-            self._statement_split
-            or isinstance(expression, exp.Update)
-            or (isinstance(expression, exp.Insert) and not isinstance(expression.expression, exp.Values))
         ):
             return expression, None
 
@@ -574,14 +566,7 @@ class FakeSnowflakeCursor:
                 table = text_length.table_name(written)
                 columns = functools.cache(lambda: catalog.column_defaults(target))
                 if isinstance(expression, exp.Insert):
-                    # VALUES's checked values are string literals and binds, which Python decides as DuckDB would,
-                    # but quicker, and without aborting a transaction
-                    decide = (
-                        text_length.python_check(expression, params)
-                        if isinstance(expression.expression, exp.Values)
-                        else None
-                    )
-                    text_length.check_insert(expression, table, lengths, columns, stored, decide=decide)
+                    text_length.check_insert(expression, table, lengths, columns, stored)
                 else:
                     text_length.check_update(expression, table, lengths, columns, stored)
 
@@ -620,13 +605,8 @@ class FakeSnowflakeCursor:
                     expression.set("expression", text_length.wrap_checks(select, len(names), checks, names))
             return expression, None
 
-        if not (isinstance(expression, exp.Select) and (outputs := text_length.checked_outputs(expression, 0, stored))):
+        if not (isinstance(expression, exp.Select) and text_length.checked_outputs(expression, 0, stored)):
             # only a query's own result columns that are sized casts are checked
-            return expression, None
-        if in_transaction:
-            if not any(value for arg, value in expression.args.items() if arg != "expressions"):
-                # a SELECT of constants, which makes one row, so evaluates each cast once: the first too long fails
-                raise text_length.cast_error(outputs[0][2])
             return expression, None
         if not (names := self._result_names(expression, params)):
             return expression, None

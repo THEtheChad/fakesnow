@@ -1511,8 +1511,9 @@ def test_copy_into_purge_failed_statement(cur: snowflake.connector.cursor.Snowfl
     _put(cur, stage, {"ok.csv": "abc\n"})
     cur.execute("begin")
     cur.execute(f"copy into example from @{stage} file_format=(type=csv) purge=true")
+    # a statement failing at runtime, as Snowflake fails it too: a too-long string in a transaction isn't checked
     with pytest.raises(ProgrammingError):
-        cur.execute("insert into example values ('toolongstring')")
+        cur.execute("select 'x'::int")
     cur.execute(end)
     cur.execute("select count(*) from example")
     (loaded,) = cur.fetchone() or (None,)
@@ -1980,6 +1981,17 @@ def test_copy_into_csv_text_fields(
 # --- a failed check in a transaction the session has open, where Snowflake fails only the statement
 
 
+# Snowflake fails these with 100078 or 100074 and the transaction goes on, but a check failing in DuckDB would abort
+# its transaction, and one decided before DuckDB binds the statement could hide another error, so in a transaction the
+# session has open nothing is checked
+NOT_CHECKED_IN_A_TRANSACTION = pytest.mark.xfail(
+    raises=pytest.fail.Exception,
+    reason="in a transaction the session has open, no VARCHAR(n) length is checked",
+    strict=True,
+)
+
+
+@NOT_CHECKED_IN_A_TRANSACTION
 def test_sized_cast_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table keepme (i int)")
     cur.execute("begin")
@@ -1995,6 +2007,7 @@ def test_sized_cast_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeCu
     assert cur.fetchall() == [(1,), (2,)]
 
 
+@NOT_CHECKED_IN_A_TRANSACTION
 @pytest.mark.parametrize("autocommit", [True, False])
 def test_insert_in_a_transaction(_fakesnow: None, autocommit: bool):
     with (
@@ -2023,13 +2036,35 @@ def test_insert_in_a_transaction(_fakesnow: None, autocommit: bool):
         assert cur.fetchall() == [(1, "ok"), (5, "ok")]
 
 
-# Snowflake fails these with 100078 or 100074 and the transaction goes on, but DuckDB evaluates the values, and a check
-# failing there would abort its transaction, so in one the session has open they're written unchecked
-NOT_CHECKED_IN_A_TRANSACTION = pytest.mark.xfail(
-    raises=pytest.fail.Exception,
-    reason="in a transaction the session has open, only a string literal or bind INSERT ... VALUES writes is checked",
-    strict=True,
+# Snowflake's errors binding these, which come before any length's: fakesnow gives upstream's where they differ
+@pytest.mark.parametrize("transaction", [False, True])
+@pytest.mark.parametrize(
+    ("statement", "errno"),
+    [
+        ("select no_such_col, 'abc'::varchar(2)", 904),
+        # Snowflake 002139, fakesnow 002003
+        ("select no_such_func(1), 'abc'::varchar(2)", None),
+        ("insert into t (v, missing_col) values ('abc', 1)", 904),
+        # Snowflake 002020, fakesnow 002043
+        ("insert into t values ('abc', 'extra')", None),
+        # Snowflake 002025, fakesnow 002043
+        ("insert into t (v, v) values ('abc', 'ok')", None),
+        # Snowflake 002012, fakesnow 001003
+        ("insert into t values ('abc'), ('ok', 'extra')", None),
+    ],
 )
+def test_binding_errors_before_lengths(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statement: str, errno: int | None, transaction: bool
+):
+    cur.execute("create table t (v varchar(2))")
+    if transaction:
+        cur.execute("begin")
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(statement)
+    if errno:
+        assert excinfo.value.errno == errno
+    else:
+        assert excinfo.value.errno not in (100074, 100078)
 
 
 @NOT_CHECKED_IN_A_TRANSACTION
@@ -2063,6 +2098,7 @@ def test_not_checked_in_a_transaction(cur: snowflake.connector.cursor.SnowflakeC
     assert cur.fetchall() == [(1,), (2,)]
 
 
+@NOT_CHECKED_IN_A_TRANSACTION
 def test_write_pandas_in_a_transaction(conn: snowflake.connector.SnowflakeConnection):
     cur = conn.cursor()
     cur.execute("create table keepme (i int)")
@@ -2144,6 +2180,7 @@ def test_copy_into_csv_escape(cur: snowflake.connector.cursor.SnowflakeCursor):
         ("('ab'::varchar(2) || 'cd'::varchar(3)) || 'e'::varchar(1)", "VARCHAR(6)", "abcdefg"),
         # a literal is at least one long, and counted in characters
         ("'a'::varchar(1) || ''", "VARCHAR(2)", "abc"),
+        ("'ab'::varchar(2) || ''", "VARCHAR(3)", "abcd"),
         ("concat('a'::varchar(1), '')", "VARCHAR(2)", "abc"),
         ("concat('a'::varchar(1), '', '')", "VARCHAR(3)", "abcd"),
         ("'' || 'a'::varchar(2) || ''", "VARCHAR(4)", "abcde"),
@@ -2274,3 +2311,19 @@ def test_write_pandas_skip_file_in_chunks(conn: snowflake.connector.SnowflakeCon
     assert result[:3] == (False, 2, 2)
     cur.execute("select * from target")
     assert cur.fetchall() == [("ok",)]
+
+
+@pytest.mark.parametrize(
+    ("expression", "value"),
+    [
+        # Snowflake describes these VARCHAR(12) and VARCHAR(2), fakesnow with the default length, as it doesn't size
+        # CONCAT_WS, which puts its separator between the parts
+        ("concat_ws('---', 'ab'::varchar(2), 'cd'::varchar(2), 'ef'::varchar(2))", "ab---cd---ef"),
+        ("concat_ws(',', 'ab'::varchar(2))", "ab"),
+    ],
+)
+def test_create_table_as_concat_ws(cur: snowflake.connector.cursor.SnowflakeCursor, expression: str, value: str):
+    cur.execute(f"create table example as select {expression} as v")
+    cur.execute(f"insert into example values ('{value}')")
+    cur.execute("select count(*) from example where v = %s", (value,))
+    assert cur.fetchall() == [(2,)]

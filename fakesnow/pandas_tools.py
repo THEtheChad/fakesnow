@@ -194,8 +194,9 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-# The words Snowflake can't parse as write_pandas's unquoted columns, checked on Snowflake 10.44
-_REJECTED_UNQUOTED_COLUMNS = SNOWFLAKE_RESERVED_NAMES | {"select", "from", "where", "values", "not"}
+# Words Snowflake can't parse as write_pandas's unquoted columns, each checked on Snowflake 10.44. It may reject others
+# too, which are left to fail, or not, as DuckDB parses them.
+_REJECTED_UNQUOTED_COLUMNS = SNOWFLAKE_RESERVED_NAMES | {"select", "from", "where", "values", "not", "as", "on", "set"}
 
 
 # the connector binds a table name to IDENTIFIER(?), which takes unquoted and quoted names separated by dots, with
@@ -443,7 +444,7 @@ def _check_text_lengths(
     on_error: str,
 ) -> tuple[pd.DataFrame, tuple[int, str, int] | None]:
     """The rows to load, having checked the dataframe's strings against the target's VARCHAR(n) lengths, as the
-    connector's COPY INTO does: in Python, so a failure never aborts a transaction the session has open.
+    connector's COPY INTO does, in Python, once the table and its columns are known to exist. Not in a transaction.
 
     With ON_ERROR = ABORT_STATEMENT, the default, the first string too long fails the load. With CONTINUE the rows
     without one load, and with SKIP_FILE none do, and either returns how many were rejected, the first's error and
@@ -453,8 +454,11 @@ def _check_text_lengths(
     mode = on_error.lower()
     if target is None or mode not in ("abort_statement", "continue", "skip_file"):
         return df, None
-    # outside a transaction, where a cached length can't be from before another connection changed it
-    lengths = conn.catalog.text_lengths(target, cache=not conn._in_transaction)  # noqa: SLF001
+    if conn._in_transaction or not conn._autocommit:  # noqa: SLF001
+        # in a transaction the session has open nothing is checked, as for the cursor's statements, see
+        # FakeSnowflakeCursor._check_text_lengths
+        return df, None
+    lengths = conn.catalog.text_lengths(target)
     checked = [
         (values, size)
         for col, (_, values) in zip(columns, df.items(), strict=True)

@@ -1313,11 +1313,12 @@ def _concatenated_length(node: Expr) -> int | None:
     """
     while isinstance(node, exp.Paren):
         node = node.this
-    if isinstance(node, exp.Cast):
+    if type(node) is exp.Cast:
         size = text_length.declared_length(node.to)
     elif isinstance(node, exp.Literal) and node.is_string:
         size = max(len(node.this), 1)
-    elif isinstance(node, (exp.DPipe, exp.Concat)):
+    elif type(node) in (exp.DPipe, exp.Concat):
+        # exactly these, not a subclass such as CONCAT_WS, which adds its separator between parts
         parts = [node.this, node.expression] if isinstance(node, exp.DPipe) else node.expressions
         sizes = [_concatenated_length(part) for part in parts]
         size = None if None in sizes else sum(s for s in sizes if s is not None)

@@ -4,7 +4,7 @@ a string longer than n characters fails, it's never truncated.
 The checks are expressions DuckDB evaluates with the statement, so only statements that write to a column with
 a length, or that cast to one, change. A failed check raises DuckDB's error(), which `error` maps to Snowflake's.
 That aborts DuckDB's transaction, where Snowflake fails only the statement, so in a transaction the session has open
-only what Python can decide is checked, see python_check.
+nothing is checked, see FakeSnowflakeCursor._check_text_lengths.
 
 Only a value that is directly text Snowflake gives exactly as DuckDB does is checked, see is_checked: a string
 literal, a bind parameter of text, or a text column of a table. Anything else, eg: a function's result or a number
@@ -108,7 +108,6 @@ def check_insert(
     *,
     load: Load | None = None,
     strings: bool = False,
-    decide: Callable[[Expr, int, str], None] | None = None,
 ) -> exp.Insert:
     """Check the strings an INSERT writes into the target's columns with a length.
 
@@ -117,8 +116,7 @@ def check_insert(
     VALUES whose rows are all checked values, see is_checked, and a single plain SELECT's checked items are checked.
     The error names `table` as a DML error does, or without a table is a cast's. `load` raises instead the error
     Snowflake gives loading a file's values, with COPY INTO, which are all the file's own text. `strings` says every
-    value is known to be a string, eg: a dataframe's, which DuckDB may read as another type, eg: an ENUM. With
-    `decide`, VALUES's values are decided by it, see python_check, and the statement is left as it is.
+    value is known to be a string, eg: a dataframe's, which DuckDB may read as another type, eg: an ENUM.
     """
     source = expression.expression
     if not isinstance(source, (exp.Query, exp.Values)):
@@ -180,12 +178,11 @@ def check_insert(
     if isinstance(source, exp.Values):
         for values in rows:
             for i, (column, size) in checked:
-                if i >= len(values) or (value := default(values[i], column)) is None:
-                    continue
-                if decide:
-                    # checked in Python, the statement left as it is, see python_check
-                    decide(value, size, "" if load or table is None else dml_error(table, column))
-                elif (replacement := check(value, column, size)) is not None:
+                if (
+                    i < len(values)
+                    and (value := default(values[i], column)) is not None
+                    and (replacement := check(value, column, size)) is not None
+                ):
                     values[i].replace(replacement)
         return expression
 
@@ -448,39 +445,6 @@ def _snowflake_error(errno: str, head: str, value: str) -> snowflake.connector.e
 def load_error(size: int, value: str) -> snowflake.connector.errors.ProgrammingError:
     """Snowflake's error for a loaded file's string that's too long, eg: write_pandas's."""
     return _snowflake_error(_LOAD_ERRNOS["file"], str(size), value)
-
-
-def cast_error(item: Expr) -> snowflake.connector.errors.ProgrammingError:
-    """Snowflake's error for a SELECT item that's a sized cast of a string literal too long for it, see
-    checked_outputs."""
-    cast = item.this if isinstance(item, exp.Alias) else item
-    assert isinstance(cast, exp.Cast) and isinstance(cast.this, exp.Literal) and cast.this.is_string
-    return _snowflake_error(_DML_ERRNO, "", cast.this.this)
-
-
-def python_check(expression: Expr, params: object) -> Callable[[Expr, int, str], None]:
-    """For check_insert's VALUES in a transaction the session has open, which a check failing in DuckDB would abort,
-    where Snowflake fails only the statement: decide a string literal's, or a string bind parameter's, length in
-    Python, raising Snowflake's error before anything runs, and leave any other value unchecked."""
-    # each placeholder's bind, by its position among the statement's
-    binds = {id(p): i for i, p in enumerate(expression.find_all(exp.Placeholder, bfs=False))}
-
-    def decide(value: Expr, size: int, error_prefix: str) -> None:
-        if isinstance(value, exp.Literal) and value.is_string:
-            text = value.this
-        elif (
-            isinstance(value, exp.Placeholder)
-            and isinstance(params, list)
-            and 0 <= (index := binds.get(id(value), -1)) < len(params)
-            and isinstance(params[index], str)
-        ):
-            text = params[index]
-        else:
-            return
-        if len(text) > size:
-            raise _snowflake_error(_DML_ERRNO, error_prefix, text)
-
-    return decide
 
 
 def _checked_length(cast: exp.Cast) -> int | None:

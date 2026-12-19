@@ -1156,6 +1156,7 @@ def test_write_pandas_auto_create_unquoted_column_name_snowflake_accepts(
     [
         *("group", "order", "qualify", "null", "select", "from", "where", "values", "not"),
         *("all", "any", "by", "column", "create", "ilike", "in", "is", "some", "table", "tablesample", "to"),
+        *("as", "on", "set"),
     ],
 )
 def test_write_pandas_unquoted_column_name_reserved_by_snowflake(
