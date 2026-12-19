@@ -26,7 +26,7 @@ import fakesnow.expr as expr
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
-from fakesnow.dialect import FakesnowDuckDB, parse_one, syntax_error
+from fakesnow.dialect import FakesnowDuckDB, check_table_names, parse_one, syntax_error
 from fakesnow.params import MutableParams
 from fakesnow.rowtype import ColumnInfo, columns_as_rowtype, describe_as_result_metadata, rowtype_as_result_metadata
 from fakesnow.transforms import stage
@@ -484,6 +484,9 @@ class FakeSnowflakeCursor:
             self._store_result(CachedQueryResult(source.table, source.table.num_rows, source.columns, transformed))
             return
 
+        # The session catalog renames temporary tables, so DuckDB never sees a name like GROUP to reject it.
+        check_table_names(transformed)
+
         # Snowflake implicitly commits any active transaction before executing DDL statements,
         # whether the transaction started implicitly (autocommit=False) or via explicit BEGIN.
         # Commit before temporary-table preparation so catalog lookups do not run inside an
@@ -503,7 +506,18 @@ class FakeSnowflakeCursor:
             self._conn._in_transaction = False
 
         bound = self._conn.catalog.prepare(transformed, self._conn._database, self._conn._logical_schema)
-        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
+        try:
+            # CREATE TABLE ... AS SELECT * runs DuckDB's DESCRIBE on the query
+            transformed = bound.expression.transform(
+                lambda e: transforms.create_table_as(e, self._duck_conn), copy=False
+            )
+        except duckdb.ParserException as e:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=expr.decode_ident(e.args[0]), errno=1003, sqlstate="42000"
+            ) from e
+        except duckdb.CatalogException as e:
+            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2003, sqlstate="42S02") from e
         cmd = expr.key_command(transformed)
 
         sql = transformed.sql(dialect=FakesnowDuckDB)

@@ -131,7 +131,7 @@ cases = [
             FILE_FORMAT = (TYPE = 'PARQUET')
             """,
             expected_inserts=[
-                "INSERT INTO TABLE1 SELECT CAST((B) AS BIGINT), CAST((A) AS BIGINT) FROM READ_PARQUET('s3://{bucket}/foo.parquet')"
+                'INSERT INTO TABLE1 SELECT CAST(("B") AS BIGINT), CAST(("A") AS BIGINT) FROM READ_PARQUET(\'s3://{bucket}/foo.parquet\')'
             ],
             data=pd.DataFrame({"A": [1, 2], "B": [11, 12]}).to_parquet(),
             expected_rows_loaded=2,
@@ -1552,8 +1552,7 @@ def test__strip_json_extract():
         )
         .transform(_strip_json_extract)
         .sql()
-        # TODO: quoted????
-        == "SELECT CAST(A AS INT), CAST(B AS INT) FROM @stage1"
+        == 'SELECT CAST("A" AS INT), CAST("B" AS INT) FROM @stage1'
     )
 
     # after all our transforms sql becomes
@@ -1566,7 +1565,7 @@ def test__strip_json_extract():
         )
         .transform(_strip_json_extract)
         .sql()
-        == "SELECT CAST((A) AS BIGINT), CAST((B) AS BIGINT) FROM @stage1"
+        == 'SELECT CAST(("A") AS BIGINT), CAST(("B") AS BIGINT) FROM @stage1'
     )
 
 
@@ -1599,3 +1598,27 @@ def parse(sql: str) -> tuple[exp.Copy, CopyParams]:
     assert isinstance(expr, exp.Copy)
     cparams = _params(expr)
     return expr, cparams
+
+
+@pytest.mark.parametrize("name", ["group", "order"])
+def test_copy_into_table_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str) -> None:
+    cur.execute(f'CREATE TABLE "{name.upper()}" (a INT)')
+    cur.execute("CREATE STAGE reserved_word_stage")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"COPY INTO {name} FROM @reserved_word_stage")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_copy_into_column_name_reserved_by_snowflake(
+    cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("1\n")
+    cur.execute('CREATE TABLE target ("GROUP" INT)')
+    cur.execute("CREATE STAGE reserved_word_stage")
+    cur.execute(f"PUT 'file://{path}' @reserved_word_stage")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("COPY INTO target (group) FROM @reserved_word_stage")
+    assert "001003 (42000)" in str(excinfo.value)

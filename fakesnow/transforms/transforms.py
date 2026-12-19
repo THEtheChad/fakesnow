@@ -10,7 +10,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB, check_unquoted_name
 from fakesnow.expr import decode_ident, encode_ident, sql_decode
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.variables import Variables
@@ -1635,7 +1635,7 @@ def create_table_as(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
 
         if any(isinstance(expr, exp.Star) for expr in select_query.expressions):
             # convert SELECT * to SELECT <col1>, <col2>, ...
-            duck_conn.execute(f"DESCRIBE {select_query}")
+            duck_conn.execute(f"DESCRIBE {select_query.sql(dialect=FakesnowDuckDB)}")
             select_query.set(
                 "expressions",
                 [exp.Column(this=exp.Identifier(this=col[0], quoted=True)) for col in duck_conn.fetchall()],
@@ -1650,6 +1650,8 @@ def create_table_as(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
         new_expressions = []
         for i, col_def in enumerate(create_col_defs):
             create_col_id = col_def.this
+            # the names become aliases of the SELECT, which DuckDB accepts even where Snowflake rejects them
+            check_unquoted_name(create_col_id)
             assert isinstance(create_col_id, exp.Identifier), f"Expected Identifier, got {type(create_col_id)}"
             create_col_type = col_def.kind
             select_col = select_query.expressions[i]
