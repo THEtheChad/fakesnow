@@ -1033,3 +1033,24 @@ def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
 
     dcur.execute("SELECT a FROM example")
     assert dcur.fetchall() == [{"A": 3}]
+
+
+def test_identifier_table_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "GROUP" (x int)')
+    cur.execute('insert into "GROUP" values (1)')
+    cur.execute("select g.x from identifier('group') g")
+    assert cur.fetchall() == [(1,)]
+
+
+def test_identifier_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table example ("NULL" int)')
+    cur.execute("insert into example values (42)")
+    cur.execute("select identifier('null') from example")
+    assert cur.fetchall() == [(42,)]
+
+
+def test_identifier_table_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (x int)")
+    cur.execute("insert into example values (1)")
+    cur.execute("select e.x from identifier('example') e")
+    assert cur.fetchall() == [(1,)]

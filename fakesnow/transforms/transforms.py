@@ -737,6 +737,17 @@ def identifier(expression: Expr, params: MutableParams | None) -> Expr:
     if not isinstance(expression, exp.Table):
         return expression
 
+    table = _identifier_table(expression, params)
+    if table is not expression:
+        # the table keeps what's written beside the name, eg: its alias or joins
+        for key, value in expression.args.items():
+            if key not in ("this", "db", "catalog") and value:
+                table.set(key, value)
+    return table
+
+
+def _identifier_table(expression: exp.Table, params: MutableParams | None) -> Expr:
+    """The table IDENTIFIER() names, without the args beside its name, eg: an alias."""
     if (
         isinstance(expression.this, exp.Anonymous)
         and isinstance(expression.this.this, str)

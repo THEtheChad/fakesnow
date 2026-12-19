@@ -55,6 +55,9 @@ class FakesnowDuckDB(DuckDB):
         def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
             this = expression.this
             if this and this.is_string and "expressions" not in expression.args:
+                if this.name.lower() in SNOWFLAKE_RESERVED_NAMES:
+                    # a word Snowflake reserves is a name here, which sqlglot would parse as SQL, eg: NULL
+                    return exp.to_identifier(this.name.upper(), quoted=True).sql(DuckDB)
                 # IDENTIFIER() holds a name, not SQL, so quote reserved words inside it like DuckDB does.
                 return sqlglot.maybe_parse(this.name).sql(DuckDB)
             return super().dynamicidentifier_sql(expression)

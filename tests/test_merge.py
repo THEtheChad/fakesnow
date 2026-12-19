@@ -740,3 +740,25 @@ def test_merge_no_rows_affected_returns_integer_counts(dcur: snowflake.connector
     dcur.execute(merge)
     assert dcur.fetchall() == [{"number of rows inserted": 0, "number of rows updated": 0}]
     assert dcur.rowcount == 0
+
+
+def test_merge_into_identifier_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "QUALIFY" (id int, v int)')
+    cur.execute("create table src (id int, v int)")
+    cur.execute("insert into src values (1, 10)")
+
+    cur.execute(
+        "merge into identifier('qualify') t using src s on t.id = s.id when not matched then insert (id, v) values (s.id, s.v)"
+    )
+    assert cur.fetchall() == [(1,)]
+
+
+def test_merge_using_identifier_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "QUALIFY" (id int, v int)')
+    cur.execute('insert into "QUALIFY" values (1, 10)')
+    cur.execute("create table target (id int, v int)")
+
+    cur.execute(
+        "merge into target t using identifier('qualify') s on t.id = s.id when not matched then insert (id, v) values (s.id, s.v)"
+    )
+    assert cur.fetchall() == [(1,)]
