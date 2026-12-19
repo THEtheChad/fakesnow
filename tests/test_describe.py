@@ -157,8 +157,8 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
     ]
 
     assert dcur.execute("describe table db1.schema1.derived").fetchall() == [
-        # TODO: preserve varchar size when derived - this should be VARCHAR(20)
-        {"name": "XVARCHAR20", "type": "VARCHAR(16777216)", **common},
+        # a CTAS column selected from a table keeps its VARCHAR(n), as on Snowflake
+        {"name": "XVARCHAR20", "type": "VARCHAR(20)", **common},
     ]
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import functools
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, ParamSpec
 
 import duckdb
 from duckdb import DuckDBPyConnection
@@ -12,6 +13,7 @@ from sqlglot import exp
 
 from fakesnow import info_schema
 from fakesnow.expr import decode_ident, sql_decode
+from fakesnow.transforms.text_length import MAX_LENGTH
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -27,6 +29,8 @@ TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
 MAX_VARCHAR_OCTET_LENGTH = 134217728
 
 LogicalName = tuple[str, str, str]
+P = ParamSpec("P")
+
 RelationKind = Literal["TABLE", "VIEW"]
 
 # The session's temporary relations in DuckDB: its temporary tables, and its temporary views, which are kept
@@ -238,12 +242,34 @@ class TempTable:
 ResolvedTable = PermanentTable | TempTable
 
 
+# Counts every store's writes to column metadata, which run outside any transaction as DDL does. A store's cache of
+# text lengths holds while the count is unchanged, so no connection writes with lengths another has changed.
+_column_metadata_writes = 0
+
+
+def _writes_column_metadata(write: Callable[P, None]) -> Callable[P, None]:
+    """Count a store method's write once it's done, whether or not it succeeds."""
+
+    @functools.wraps(write)
+    def counted(*args: P.args, **kwargs: P.kwargs) -> None:
+        global _column_metadata_writes
+        try:
+            write(*args, **kwargs)
+        finally:
+            _column_metadata_writes += 1
+
+    return counted
+
+
 class TableMetadataStore:
     """Owns DuckDB metadata tables, overlay views, comments, text lengths, and load history."""
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._duck_conn = duck_conn
         self._initialized = False
+        # every INSERT and UPDATE reads its target's text lengths, see text_lengths
+        self._text_lengths: dict[str | LogicalName, dict[str, int]] = {}
+        self._text_lengths_writes = _column_metadata_writes
 
     @property
     def initialized(self) -> bool:
@@ -306,6 +332,53 @@ class TableMetadataStore:
         ).fetchall()
         return bool(rows)
 
+    def permanent_relation_kind(self, database: str, schema: str, table: str) -> RelationKind | None:
+        """Whether a permanent table or view of this name exists, and which, matched as permanent_relation_exists."""
+        rows = self._duck_conn.execute(
+            """
+            SELECT 'TABLE' FROM duckdb_tables()
+            WHERE NOT temporary
+              AND upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+              AND table_name = ?
+            UNION ALL
+            SELECT 'VIEW' FROM duckdb_views()
+            WHERE NOT temporary
+              AND upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+              AND view_name = ?
+            LIMIT 1
+            """,
+            [database, schema, table, database, schema, table],
+        ).fetchall()
+        return rows[0][0] if rows else None
+
+    def column_text_types(self, table: ResolvedTable) -> list[tuple[str, bool]]:
+        """A table's columns in order, each with whether it's text: DuckDB's VARCHAR is only ever Snowflake's text."""
+        rows = self._duck_conn.execute(f"DESCRIBE {table.duckdb_table_sql()}").fetchall()
+        return [(name, type_ == "VARCHAR") for name, type_, *_ in rows]
+
+    def column_defaults(self, table: ResolvedTable) -> list[tuple[str, str | None]]:
+        """A table's columns in order, each with its DEFAULT as DuckDB SQL, without reading every table's columns."""
+        rows = self._duck_conn.execute(f"DESCRIBE {table.duckdb_table_sql()}").fetchall()
+        return [(name, default) for name, _, _, _, default, *_ in rows]
+
+    def text_lengths(self, table: ResolvedTable, *, cache: bool = True) -> dict[str, int]:
+        """The length of each of a table's text columns declared shorter than Snowflake's maximum.
+
+        Only lengths read with `cache` are kept, so lengths a transaction read from its snapshot, which may be older
+        than the latest write, aren't used once it's over.
+        """
+        if self._text_lengths_writes != _column_metadata_writes:
+            self._text_lengths.clear()
+            self._text_lengths_writes = _column_metadata_writes
+        key = table.temp_id if isinstance(table, TempTable) else table.logical_name
+        if (lengths := self._text_lengths.get(key)) is None:
+            lengths = {name: size for name, size in self.read_text_lengths(table) if size < MAX_LENGTH}
+            if cache:
+                self._text_lengths[key] = lengths
+        return lengths
+
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         if isinstance(target, TempTable):
             if not self._initialized:
@@ -358,6 +431,7 @@ class TableMetadataStore:
             [tuple(h) for h in records],
         )
 
+    @_writes_column_metadata
     def register_temp_table(self, table: TempTable, *, replaced: TempTable | None = None) -> None:
         self.ensure_initialized()
         if replaced is not None:
@@ -372,6 +446,7 @@ class TableMetadataStore:
             [table.temp_id, table.physical_name, table.database, table.schema, table.table, table.owner_schema_oid],
         )
 
+    @_writes_column_metadata
     def remove_temp_table(self, table: TempTable, *, drop_physical: bool) -> None:
         for meta_table in (TEMP_CATALOG_TABLE, TEMP_COLUMNS_EXT_TABLE, TEMP_CONSTRAINTS_TABLE, TEMP_LOAD_HISTORY_TABLE):
             self._duck_conn.execute(
@@ -381,6 +456,7 @@ class TableMetadataStore:
         if drop_physical:
             self._duck_conn.execute(f"DROP {table.kind} IF EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{table.physical_name}")
 
+    @_writes_column_metadata
     def rename_temp_table(self, table: TempTable) -> None:
         self._duck_conn.execute(
             f"""
@@ -402,6 +478,7 @@ class TableMetadataStore:
             [temp_id],
         )
 
+    @_writes_column_metadata
     def delete_permanent_column_ext(self, target: PermanentTable) -> None:
         self._duck_conn.execute(
             """
@@ -502,6 +579,7 @@ class TableMetadataStore:
             [*key_params, list(columns)],
         )
 
+    @_writes_column_metadata
     def reset_permanent_table(self, target: PermanentTable) -> None:
         self.delete_permanent_column_ext(target)
         self.delete_permanent_constraints(target)
@@ -512,6 +590,7 @@ class TableMetadataStore:
             [decode_ident(target.schema), decode_ident(target.table)],
         )
 
+    @_writes_column_metadata
     def rename_permanent_column_ext(self, old: PermanentTable, new: PermanentTable) -> None:
         if old.logical_name == new.logical_name:
             return
@@ -537,6 +616,7 @@ class TableMetadataStore:
         if touch_last_altered and isinstance(target, TempTable):
             self.touch_temp_last_altered(target.temp_id)
 
+    @_writes_column_metadata
     def write_text_lengths(self, target: ResolvedTable, lengths: Sequence[tuple[str, int]]) -> None:
         if isinstance(target, TempTable):
             self._duck_conn.executemany(

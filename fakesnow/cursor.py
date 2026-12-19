@@ -1,12 +1,14 @@
 # ruff: noqa: SLF001
 from __future__ import annotations
 
+import functools
 import importlib
 import os
 import re
 import sys
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from string import Template
 from types import TracebackType
@@ -25,11 +27,12 @@ import fakesnow.checks as checks
 import fakesnow.expr as expr
 import fakesnow.transforms as transforms
 from fakesnow import logger
+from fakesnow.catalog_store import ResolvedTable
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import FakesnowDuckDB, parse_one, syntax_error
 from fakesnow.params import MutableParams
 from fakesnow.rowtype import ColumnInfo, columns_as_rowtype, describe_as_result_metadata, rowtype_as_result_metadata
-from fakesnow.transforms import stage
+from fakesnow.transforms import stage, text_length
 from fakesnow.transforms.merge import operations as merge_operations
 
 if TYPE_CHECKING:
@@ -126,6 +129,10 @@ class FakeSnowflakeCursor:
         self._sfqid = None
         self._converter = _Converter()
         self._prefetch_hook: Callable[[], None] | None = None
+        # in the transaction _statement_transaction runs a statement in
+        self._in_statement_transaction = False
+        # for write_pandas's load, the positions of its columns whose values are all strings, see _check_text_lengths
+        self._loaded_strings: frozenset[int] | None = None
 
     def __enter__(self) -> Self:
         return self
@@ -238,11 +245,23 @@ class FakeSnowflakeCursor:
             # Resolve IDENTIFIER() before exploding (eg: MERGE) so its text stays a name rather than SQL.
             expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False)
 
-            for statement in self._transform_explode(expression):
-                transformed = self._transform(statement, params)
-                # a statement split into several, eg: MERGE, keeps the placeholders in whichever
-                # part reads the source rows. duckdb rejects params for the parts without any.
-                self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
+            statements = self._transform_explode(expression)
+            # Snowflake writes all of a MERGE, INSERT OVERWRITE or COPY INTO, or nothing when it fails
+            atomic = isinstance(expression, exp.Copy) or (
+                len(statements) > 1 and isinstance(expression, (exp.Merge, exp.Insert))
+            )
+            purged: list[str] = []
+            with self._statement_transaction(atomic):
+                for statement in statements:
+                    transformed = self._transform(statement, params)
+                    # a statement split into several, eg: MERGE, keeps the placeholders in whichever
+                    # part reads the source rows. duckdb rejects params for the parts without any.
+                    self._execute(transformed, params if transformed.find(exp.Placeholder) else None, purged)
+            # a COPY INTO with PURGE = TRUE keeps its files until it has loaded them all, and its transaction commits,
+            # as Snowflake does
+            self._conn._purges += purged
+            if not self._conn._in_transaction:
+                self._conn._transaction_ended(committed=True)
 
             if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):
                 self._put_file(put_stage_data)
@@ -332,6 +351,23 @@ class FakeSnowflakeCursor:
                 errno=90106,
                 sqlstate="22000",
             )
+
+    @contextmanager
+    def _statement_transaction(self, atomic: bool) -> Generator[None]:
+        """Run a statement's parts in a transaction of their own, outside one the session has open."""
+        if not (atomic and self._conn._autocommit and not self._conn._in_transaction):
+            yield
+            return
+        self._duck_conn.begin()
+        self._in_statement_transaction = True
+        try:
+            yield
+        except BaseException:
+            self._duck_conn.rollback()
+            raise
+        finally:
+            self._in_statement_transaction = False
+        self._duck_conn.commit()
 
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
@@ -425,6 +461,102 @@ class FakeSnowflakeCursor:
             )
         )
 
+    def _check_text_lengths(
+        self, expression: Expr, target: ResolvedTable | None, written: list[str] | None, params: MutableParams | None
+    ) -> tuple[Expr, list[str] | None]:
+        """Check the strings a statement writes to text columns with a length, or casts to a text type with one.
+
+        Returns the statement to run, and for a query checked from outside, the names of its result columns. A query's
+        own SQL is never changed: a check of its result columns wraps it, see text_length.wrap_checks.
+        """
+        if isinstance(expression, exp.Describe) or (
+            isinstance(expression, exp.Create) and str(expression.kind).upper() == "VIEW"
+        ):
+            # a DESCRIBE reads no values, and a view keeps the definition it was created with
+            return expression, None
+
+        tables: dict[str, list[tuple[str, bool]] | None] = {}
+
+        def stored(table: exp.Table) -> list[tuple[str, bool]] | None:
+            # a stored table's columns, and which are text, looked up once for each table the statement names
+            if (key := table.sql(dialect="duckdb")) not in tables:
+                tables[key] = self._conn.catalog.stored_columns(table, self._conn._database, self._conn._logical_schema)
+            return tables[key]
+
+        if written and target is not None and isinstance(expression, (exp.Insert, exp.Update)):
+            catalog = self._conn.catalog
+            # a transaction's view may be older than another connection's change, so what it reads isn't kept
+            cache = not (self._conn._in_transaction or self._in_statement_transaction)
+            if lengths := catalog.text_lengths(target, cache=cache):
+                table = text_length.table_name(written)
+                columns = functools.cache(lambda: catalog.column_defaults(target))
+                if isinstance(expression, exp.Insert) and self._loaded_strings is not None:
+                    # write_pandas's load of a dataframe, whose strings are checked as a file's are, see
+                    # pandas_tools._insert_df
+                    listed = expression.this.expressions if isinstance(expression.this, exp.Schema) else []
+                    loaded = {listed[i].name.lower() for i in self._loaded_strings if i < len(listed)}
+                    if lengths := {name: limit for name, limit in lengths.items() if name in loaded}:
+                        text_length.check_insert(expression, None, lengths, columns, stored, load="file", strings=True)
+                elif isinstance(expression, exp.Insert):
+                    text_length.check_insert(expression, table, lengths, columns, stored)
+                else:
+                    text_length.check_update(expression, table, lengths, columns, stored)
+
+        if (
+            written
+            and isinstance(expression, exp.Create)
+            and str(expression.kind).upper() == "TABLE"
+            and not expression.args.get("merge_internal")
+        ):
+            query = expression.expression
+            select = query.unnest() if isinstance(query, exp.Subquery) else query
+            if not (
+                isinstance(select, exp.Select)
+                # Snowflake reports a cast as a failed write only where it's evaluated as the row is written, not,
+                # eg: as rows are grouped, filtered or windowed, which isn't modelled, so isn't checked
+                and not any(value for arg, value in select.args.items() if arg not in ("expressions", "from_"))
+                and not any(item.find(exp.Window) for item in select.expressions)
+                and text_length.checked_outputs(select, 0, stored)
+            ):
+                return expression, None
+            # Snowflake names the new table qualified with the current database and schema
+            database, schema = self._conn.database, self._conn.schema
+            parts = [*([database] if len(written) < 3 and database else []), *written]
+            if len(written) < 2 and schema:
+                parts.insert(-1, schema)
+            table = text_length.table_name(parts)
+            if names := self._result_names(select, params):
+                # only an aliased column, named as Snowflake names it in the error
+                checks = {
+                    position: (size, text_length.dml_error(table, item.alias))
+                    for position, size, item in text_length.checked_outputs(select, len(names), stored)
+                    if isinstance(item, exp.Alias)
+                }
+                if checks:
+                    # the new table's columns keep the query's names
+                    expression.set("expression", text_length.wrap_checks(select, len(names), checks, names))
+            return expression, None
+
+        if not (isinstance(expression, exp.Select) and text_length.checked_outputs(expression, 0, stored)):
+            # only a query's own result columns that are sized casts are checked
+            return expression, None
+        if not (names := self._result_names(expression, params)):
+            return expression, None
+        checks = {
+            position: (size, "") for position, size, _ in text_length.checked_outputs(expression, len(names), stored)
+        }
+        # the query is checked from outside, unchanged, and its result takes the names it has
+        return text_length.wrap_checks(expression, len(names), checks), names
+
+    def _result_names(self, expression: exp.Query, params: MutableParams | None) -> list[str] | None:
+        """The names DuckDB gives a query's columns, from DESCRIBE, which binds it without running it."""
+        try:
+            rows = self._duck_conn.execute(f"DESCRIBE {expression.sql(dialect=FakesnowDuckDB)}", params).fetchall()
+        except duckdb.Error:
+            # running it raises the same error
+            return None
+        return [row[0] for row in rows]
+
     def _transform_explode(self, expression: Expr) -> list[Expr]:
         # Applies transformations that require splitting the expression into multiple expressions
         # Split transforms have limited support at the moment.
@@ -448,7 +580,7 @@ class FakeSnowflakeCursor:
         # Return original expression if no transform applied
         return [expression]
 
-    def _execute(self, transformed: Expr, params: MutableParams | None = None) -> None:
+    def _execute(self, transformed: Expr, params: MutableParams | None = None, purged: list[str] | None = None) -> None:
         self._current_result = None
         self._arrow_table = None
         self._arrow_table_fetch_index = None
@@ -499,14 +631,18 @@ class FakeSnowflakeCursor:
             or bool(transformed.args.get("col_comments"))
         )
         if is_ddl and (self._conn._in_transaction or not self._conn._autocommit):
-            self._duck_conn.commit()
-            self._conn._in_transaction = False
+            self._conn._commit_transaction()
 
+        # a COMMIT of a transaction a runtime error aborted rolls it back
+        commits = isinstance(transformed, exp.Commit) and self._conn._commits()
+        # as written, before binding renames a temporary table
+        written = _written_target(transformed)
         bound = self._conn.catalog.prepare(transformed, self._conn._database, self._conn._logical_schema)
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
+        checked, names = self._check_text_lengths(transformed, bound.target, written, params)
 
-        sql = transformed.sql(dialect=FakesnowDuckDB)
+        sql = checked.sql(dialect=FakesnowDuckDB)
 
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
@@ -544,6 +680,7 @@ class FakeSnowflakeCursor:
                     self._conn.catalog,
                     bound.target,
                     params,
+                    purged,
                 )
                 relation = self._duck_conn.sql(sql)
                 assert relation is not None
@@ -560,6 +697,11 @@ class FakeSnowflakeCursor:
                 relation = self._duck_conn.sql(sql, params=params)
                 if relation is not None:
                     result, columns = _materialize_relation(relation)
+                    if names and len(names) == len(columns):
+                        # the names of the query the checks wrap
+                        decoded = [expr.decode_ident(name) for name in names]
+                        result = result.rename_columns(decoded)
+                        columns = tuple((name, type_) for name, (_, type_) in zip(decoded, columns, strict=True))
         except duckdb.BinderException as e:
             msg = expr.decode_ident(e.args[0])
             if "Duplicate struct entry name" in msg or "Duplicate named argument" in msg:
@@ -602,11 +744,19 @@ class FakeSnowflakeCursor:
                 # snowflake doesn't error on rollback or commit outside a tx
                 result_sql = SQL_SUCCESS
             else:
+                if isinstance(transformed, exp.Commit):
+                    # eg: a conflict found as it commits, which rolls the transaction back
+                    self._conn._in_transaction = False
+                    self._conn._transaction_ended(committed=False)
                 raise e
         except duckdb.ConnectionException as e:
             raise snowflake.connector.errors.DatabaseError(msg=e.args[0], errno=250002, sqlstate="08003") from e
         except duckdb.ParserException as e:
             raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=1003, sqlstate="42000") from e
+        except duckdb.InvalidInputException as e:
+            if error := text_length.error(e):
+                raise error from None
+            raise
         except duckdb.ConversionException as e:
             # a value that can't be cast, eg: a time zone name snowflake wouldn't accept either.
             # snowflake reports this as an error rather than failing, message content may differ.
@@ -630,6 +780,7 @@ class FakeSnowflakeCursor:
             self._conn._in_transaction = True
         elif isinstance(transformed, (exp.Commit, exp.Rollback)):
             self._conn._in_transaction = False
+            self._conn._transaction_ended(committed=commits)
 
         bound.commit(in_transaction=self._conn._in_transaction)
 
@@ -983,6 +1134,14 @@ class FakeResultBatch(ResultBatch):
 
     def populate_data(self, connection: SnowflakeConnection | None = None, **kwargs: Any) -> Self:
         raise NotImplementedError()
+
+
+def _written_target(expression: Expr) -> list[str] | None:
+    """The name of the table a statement writes, as written."""
+    if not isinstance(expression, (exp.Insert, exp.Update, exp.Create)):
+        return None
+    table = expression.this.this if isinstance(expression.this, exp.Schema) else expression.this
+    return [part.name for part in table.parts] if isinstance(table, exp.Table) else None
 
 
 def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[tuple[str, str], ...]]:

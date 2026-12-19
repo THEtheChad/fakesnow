@@ -5,6 +5,7 @@ import datetime
 import gzip
 import os
 import tempfile
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -1218,3 +1219,53 @@ def test_server_fetch_multiple_arrow_batches(scur: snowflake.connector.cursor.Sn
 
     timestamp = datetime.datetime(2024, 1, 2, 3, 4, 5, 123456)
     assert scur.fetchall() == [(i, None if i % 2 == 0 else "héllo", Decimal("12.34"), timestamp) for i in range(5000)]
+
+
+def test_server_varchar_length(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    scur.execute("create table example (name varchar(5))")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        scur.execute("insert into example values ('abcdef')")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (100078, "22000")
+    assert excinfo.value.raw_msg == (
+        "DML operation to table EXAMPLE failed on column NAME with error: "
+        "String 'abcdef' is too long and would be truncated"
+    )
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "create temporary table example (name varchar(10))",
+        "create or replace temporary table example (name varchar(10))",
+        "alter table example rename to renamed",
+        "drop table example",
+    ],
+)
+def test_server_temporary_table_varchar_length_isolation(server: dict, ddl: str) -> None:
+    # DDL on another session's same-named temporary table cannot change this session's limit.
+    shared = server | {"session_parameters": {}}
+    database = f"TEMP_LENGTH_ISOLATION_{uuid.uuid4().hex.upper()}"
+    with (
+        snowflake.connector.connect(**shared, database=database, schema="S") as conn1,
+        snowflake.connector.connect(**shared, database=database, schema="S") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        if not ddl.startswith("create temporary"):
+            cur2.execute("create temporary table example (name varchar(10))")
+        cur1.execute("create temporary table example (name varchar(2))")
+        cur2.execute(ddl)
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur1.execute("insert into example values ('abc')")
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (100078, "22000")
+
+
+def test_server_varchar_length_cast_runs_once(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    # keeping a checked cast's column name never runs the query a second time
+    scur.execute("create sequence sq start 1 increment 1")
+    scur.execute("create table example (v varchar)")
+    scur.execute("insert into example values ('ab')")
+    scur.execute("select *, sq.nextval, v::varchar(3) from example")
+    assert scur.fetchall() == [("ab", 1, "ab")]
+    scur.execute("select sq.nextval")
+    assert scur.fetchall() == [(2,)]

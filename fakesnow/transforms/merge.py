@@ -2,6 +2,7 @@ import sqlglot
 from sqlglot import Expr, exp
 
 from fakesnow import checks
+from fakesnow.transforms import text_length
 
 # Implements snowflake's MERGE INTO functionality in duckdb (https://docs.snowflake.com/en/sql-reference/sql/merge).
 
@@ -18,7 +19,11 @@ def merge(merge_expr: Expr) -> list[Expr]:
     source_id = alias.this if isinstance(alias, exp.TableAlias) else source.this
     assert isinstance(source_id, exp.Identifier)
 
-    return [_create_merge_candidates(merge_expr, source_id), *_mutations(merge_expr, source_id), _counts(merge_expr)]
+    mutations = _mutations(merge_expr, source_id)
+    for mutation in mutations:
+        # for text_length, which follows the values they read from merge_candidates back to the source
+        mutation.args[text_length.MERGE_SOURCE] = source.sql(dialect="snowflake")
+    return [_create_merge_candidates(merge_expr, source_id), *mutations, _counts(merge_expr)]
 
 
 def _create_merge_candidates(merge_expr: exp.Merge, source_id: exp.Identifier) -> Expr:

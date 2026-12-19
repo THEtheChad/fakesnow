@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Iterable
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+import duckdb
 import snowflake.connector
 from duckdb import DuckDBPyConnection
 from snowflake.connector.cursor import DictCursor, SnowflakeCursor
@@ -60,6 +62,8 @@ class FakeSnowflakeConnection:
         self.results_cache = results_cache
         self._autocommit = kwargs.get("autocommit", True)
         self._in_transaction = False
+        # the staged files a COPY INTO with PURGE = TRUE loaded in the open transaction, removed when it commits
+        self._purges: list[str] = []
 
         # create database if needed
         if (
@@ -140,10 +144,41 @@ class FakeSnowflakeConnection:
     def autocommit(self, mode: bool) -> None:
         # see https://docs.snowflake.com/en/sql-reference/transactions#autocommit
         if not self._autocommit:
-            self._duck_conn.commit()
-            self._in_transaction = False
+            self._commit_transaction()
 
         self._autocommit = mode
+
+    def _commit_transaction(self) -> None:
+        """Commit the open transaction, and end it, as rolled back when DuckDB doesn't commit it."""
+        commits = self._commits()
+        try:
+            self._duck_conn.commit()
+        except duckdb.Error:
+            # eg: a conflict found as it commits, which rolls it back
+            self._in_transaction = False
+            self._transaction_ended(committed=False)
+            raise
+        self._in_transaction = False
+        self._transaction_ended(committed=commits)
+
+    def _commits(self) -> bool:
+        """Whether committing the open transaction commits it: DuckDB rolls back one a runtime error aborted."""
+        if not self._purges:
+            # only the purges depend on it
+            return True
+        try:
+            self._duck_conn.execute("SELECT 1").fetchall()
+        except duckdb.TransactionException:
+            return False
+        return True
+
+    def _transaction_ended(self, *, committed: bool) -> None:
+        """Remove the files the transaction's COPY INTO purges once it commits, as Snowflake does, or keep them."""
+        purges, self._purges = self._purges, []
+        if committed:
+            for path in purges:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
 
     def close(self, retry: bool = True) -> None:
         self._duck_conn.close()
