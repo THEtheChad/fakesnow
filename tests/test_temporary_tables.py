@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -585,6 +586,81 @@ def test_temporary_table_column_metadata_lifecycle(
         "WHERE table_name = 'LIFE_T' ORDER BY ordinal_position"
     )
     assert cur.fetchall() == expected
+
+
+@pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
+def test_show_columns_for_temporary_table(cur: snowflake.connector.cursor.SnowflakeCursor, table: str) -> None:
+    cur.execute("CREATE TEMP TABLE show_t (id INT, xarray ARRAY, code VARCHAR(3), flag BOOLEAN)")
+
+    cur.execute(f"SHOW COLUMNS IN TABLE {table}")
+    assert [(r[0], r[1], r[2], json.loads(r[3])["type"], r[9]) for r in cur.fetchall()] == [
+        ("SHOW_T", "SCHEMA1", "ID", "FIXED", "DB1"),
+        ("SHOW_T", "SCHEMA1", "XARRAY", "ARRAY", "DB1"),
+        ("SHOW_T", "SCHEMA1", "CODE", "TEXT", "DB1"),
+        ("SHOW_T", "SCHEMA1", "FLAG", "BOOLEAN", "DB1"),
+    ]
+
+
+@pytest.mark.parametrize("scope", ["", " IN SCHEMA db1.schema1", " IN DATABASE db1", " IN ACCOUNT"])
+def test_show_columns_hides_the_permanent_table_a_temporary_table_shadows(
+    cur: snowflake.connector.cursor.SnowflakeCursor, scope: str
+) -> None:
+    # unlike information_schema.columns, which lists both
+    cur.execute("CREATE TABLE same_t (p1 INT, p2 INT)")
+    cur.execute("CREATE TEMP TABLE same_t (t1 INT, t2 INT)")
+
+    cur.execute(f"SHOW COLUMNS{scope}")
+    assert [r[2] for r in cur.fetchall() if (r[9], r[1], r[0]) == ("DB1", "SCHEMA1", "SAME_T")] == ["T1", "T2"]
+
+
+@pytest.mark.parametrize("table", ["show_t", "db1.schema1.show_t"])
+def test_show_columns_in_table_shows_the_shadowing_temporary_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, table: str
+) -> None:
+    # A temporary table takes precedence over a permanent table of the same name, see
+    # https://docs.snowflake.com/en/user-guide/tables-temp-transient
+    cur.execute("CREATE TABLE show_t (p INT)")
+    cur.execute("CREATE TEMP TABLE show_t (t ARRAY)")
+
+    cur.execute(f"SHOW COLUMNS IN TABLE {table}")
+    assert [r[2] for r in cur.fetchall()] == ["T"]
+
+    cur.execute("DROP TABLE show_t")
+    cur.execute(f"SHOW COLUMNS IN TABLE {table}")
+    assert [r[2] for r in cur.fetchall()] == ["P"]
+
+
+def test_show_columns_in_schema_orders_temporary_and_permanent_tables(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE a_t (id INT, x ARRAY)")
+    cur.execute("CREATE TABLE b_t (id INT, y VARCHAR(3))")
+    cur.execute("CREATE TEMP TABLE c_t (id INT, z OBJECT)")
+
+    cur.execute("SHOW COLUMNS IN SCHEMA db1.schema1")
+    assert [(r[0], r[2]) for r in cur.fetchall()] == [
+        ("A_T", "ID"),
+        ("A_T", "X"),
+        ("B_T", "ID"),
+        ("B_T", "Y"),
+        ("C_T", "ID"),
+        ("C_T", "Z"),
+    ]
+
+
+def test_show_columns_for_temporary_table_isolated_between_sessions(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("CREATE TEMP TABLE sess_t (v ARRAY)")
+        cur2.execute("CREATE TEMP TABLE sess_t (v OBJECT)")
+
+        for cur, data_type in [(cur1, "ARRAY"), (cur2, "OBJECT")]:
+            cur.execute("SHOW COLUMNS IN TABLE sess_t")
+            assert [json.loads(r[3])["type"] for r in cur.fetchall()] == [data_type]
 
 
 def test_internal_temp_catalog_tables_hidden_from_show(dcur: snowflake.connector.cursor.DictCursor) -> None:

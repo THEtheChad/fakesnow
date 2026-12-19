@@ -32,6 +32,7 @@ from fakesnow.catalog_store import (
     TempTable,
 )
 from fakesnow.expr import decode_ident
+from fakesnow.transforms import show
 from fakesnow.transforms.transforms import SNOWFLAKE_TYPE, SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
@@ -263,6 +264,10 @@ class SessionCatalog:
             "VIEW",
         ):
             resolved_target = self._prepare_describe(expression, current_database, current_schema, live, skip_ids)
+        elif isinstance(expression, exp.Select) and isinstance(
+            shown := expression.args.get("show_columns_table"), exp.Table
+        ):
+            self._prepare_show_columns_table(expression, shown, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Copy):
             resolved_target = self._prepare_copy(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Insert):
@@ -768,6 +773,29 @@ class SessionCatalog:
             _rewrite_table_ref(table, resolved)
         return resolved
 
+    def _prepare_show_columns_table(
+        self,
+        expression: exp.Select,
+        shown: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+        skip_ids: set[int],
+    ) -> None:
+        """SHOW COLUMNS IN TABLE lists the one table its name resolves to, temporary before permanent."""
+        source = next((t for t in expression.find_all(exp.Table) if _ident_name(t.this) == "_FS_SHOW_COLUMNS"), None)
+        if source is None:
+            return
+        skip_ids.add(id(source))
+        resolved = self._resolve_table(shown, current_database, current_schema, live, allow_public_fallback=False)
+        if not isinstance(resolved, TempTable):
+            return
+        query = sqlglot.parse_one(_show_columns_sql(permanent=False), read="duckdb")
+        skip_ids.update(id(table) for table in query.find_all(exp.Table))
+        source.replace(
+            exp.Subquery(this=query, alias=exp.TableAlias(this=exp.Identifier(this="_FS_SHOW_COLUMNS", quoted=False)))
+        )
+
     def _prepare_copy(
         self,
         expression: exp.Copy,
@@ -876,7 +904,7 @@ class SessionCatalog:
 
     def _overlay_info_schema_table(self, table: exp.Table, current_database: str | None) -> None:
         name = _ident_name(table.this)
-        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY"}
+        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY", "_FS_SHOW_COLUMNS"}
         catalog = _ident_name(table.args.get("catalog")) or current_database
         if not catalog:
             return
@@ -885,7 +913,10 @@ class SessionCatalog:
         perm_ref = table.copy()
         perm_ref.set("alias", None)
         catalog_lit = exp.Literal.string(decode_ident(catalog)).sql(dialect="duckdb")
-        if name == "_FS_LOAD_HISTORY":
+        if name == "_FS_SHOW_COLUMNS":
+            # SHOW COLUMNS reads every database's columns and filters them itself.
+            union_sql = _show_columns_sql(permanent=True)
+        elif name == "_FS_LOAD_HISTORY":
             union_sql = (
                 f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
                 f"UNION ALL "
@@ -1112,11 +1143,35 @@ def _declared_type(data_type: exp.DataType) -> str | None:
     return data_type.meta.get(SNOWFLAKE_TYPE)
 
 
+_SHOW_COLUMNS_PERMANENT_SOURCE = "_fs_global._fs_information_schema._fs_columns"
+_SHOW_COLUMNS_TEMPORARY_SOURCE = f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}"
+
+
+def _show_columns_sql(*, permanent: bool) -> str:
+    """SHOW COLUMNS over the INFORMATION_SCHEMA.COLUMNS views, ordered as the permanent SHOW COLUMNS view is.
+
+    It lists the session's temporary tables and, if permanent, the permanent tables none of them shadows: unlike
+    INFORMATION_SCHEMA.COLUMNS, SHOW COLUMNS never lists a permanent table a temporary one shadows.
+    """
+    sources = f"SELECT * FROM {_SHOW_COLUMNS_TEMPORARY_SOURCE}"
+    if permanent:
+        sources += (
+            f" UNION ALL SELECT * FROM {_SHOW_COLUMNS_PERMANENT_SOURCE} AS p WHERE NOT EXISTS ("
+            f"SELECT 1 FROM {_SHOW_COLUMNS_TEMPORARY_SOURCE} AS t WHERE t.table_catalog = p.table_catalog "
+            "AND t.table_schema = p.table_schema AND t.table_name = p.table_name)"
+        )
+    return (
+        f"SELECT {show.show_columns_projection_sql()} FROM ({show.show_columns_source_sql(sources)}) AS columns "
+        "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
+    )
+
+
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:
     return _ident_name(table.args.get("db")) == "_FS_INFORMATION_SCHEMA" and _ident_name(table.this) in {
         "_FS_TABLES",
         "_FS_COLUMNS",
         "_FS_LOAD_HISTORY",
+        "_FS_SHOW_COLUMNS",
     }
 
 
