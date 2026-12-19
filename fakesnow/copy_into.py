@@ -18,7 +18,7 @@ from sqlglot import Expr, exp
 import fakesnow.transforms.stage as stage
 import fakesnow.transforms.text_length as text_length
 from fakesnow import logger
-from fakesnow.dialect import FakesnowDuckDB
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB
 from fakesnow.expr import decode_ident, encode_ident
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
@@ -579,7 +579,11 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
     for p in expr.find_all(exp.Parameter):
         if p == dollar1 and p.parent and (key := p.parent.expression.find(exp.JSONPathKey)):
             assert p.parent.parent, expr
-            p.parent.parent.args["this"] = exp.Identifier(this=key.this, quoted=True)
+            field = exp.to_identifier(key.this)
+            if field.name.lower() in SNOWFLAKE_RESERVED_NAMES:
+                # FakesnowDuckDB leaves these unquoted for DuckDB to reject, but a field's name is always a name
+                field.set("quoted", True)
+            p.parent.parent.args["this"] = field
 
     return expr
 

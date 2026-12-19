@@ -21,6 +21,7 @@ from sqlglot import exp
 
 from fakesnow import logger
 from fakesnow.copy_into import CopyParams, ReadCSV, _from_source, _params, _source_urls, _strip_json_extract
+from fakesnow.dialect import FakesnowDuckDB
 from tests.utils import dindent
 
 
@@ -131,7 +132,7 @@ cases = [
             FILE_FORMAT = (TYPE = 'PARQUET')
             """,
             expected_inserts=[
-                'INSERT INTO TABLE1 SELECT CAST(("B") AS BIGINT), CAST(("A") AS BIGINT) FROM READ_PARQUET(\'s3://{bucket}/foo.parquet\')'
+                "INSERT INTO TABLE1 SELECT CAST((B) AS BIGINT), CAST((A) AS BIGINT) FROM READ_PARQUET('s3://{bucket}/foo.parquet')"
             ],
             data=pd.DataFrame({"A": [1, 2], "B": [11, 12]}).to_parquet(),
             expected_rows_loaded=2,
@@ -1552,7 +1553,8 @@ def test__strip_json_extract():
         )
         .transform(_strip_json_extract)
         .sql()
-        == 'SELECT CAST("A" AS INT), CAST("B" AS INT) FROM @stage1'
+        # TODO: quoted????
+        == "SELECT CAST(A AS INT), CAST(B AS INT) FROM @stage1"
     )
 
     # after all our transforms sql becomes
@@ -1565,7 +1567,18 @@ def test__strip_json_extract():
         )
         .transform(_strip_json_extract)
         .sql()
-        == 'SELECT CAST(("A") AS BIGINT), CAST(("B") AS BIGINT) FROM @stage1'
+        == "SELECT CAST((A) AS BIGINT), CAST((B) AS BIGINT) FROM @stage1"
+    )
+
+
+def test__strip_json_extract_reserved_field():
+    # a field named like a word Snowflake reserves stays a name in the DuckDB SQL, which FakesnowDuckDB would leave
+    # unquoted for DuckDB to reject
+    sql = "SELECT $1:group::integer FROM @stage1"
+
+    assert (
+        sqlglot.parse_one(sql, read="snowflake").transform(_strip_json_extract).sql(dialect=FakesnowDuckDB)
+        == 'SELECT CAST("group" AS INT) FROM @stage1'
     )
 
 
