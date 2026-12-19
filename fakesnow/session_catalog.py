@@ -31,6 +31,7 @@ from fakesnow.catalog_store import (
     TempTable,
 )
 from fakesnow.expr import decode_ident
+from fakesnow.transforms import text_length
 from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
@@ -42,6 +43,23 @@ __all__ = [
     "SessionCatalog",
     "TempTable",
 ]
+
+
+# The args a CTAS's SELECT and its table may have for it to keep its source columns' lengths, see
+# SessionCatalog._source_text_lengths. Any other arg that's set, eg: WITH, a join or a sample, means it doesn't.
+CTAS_SOURCE_SELECT_ARGS = (
+    "expressions",
+    "from_",
+    "where",
+    "group",
+    "having",
+    "qualify",
+    "order",
+    "limit",
+    "offset",
+    "distinct",
+)
+CTAS_SOURCE_TABLE_ARGS = ("this", "db", "catalog", "alias")
 
 
 @dataclass(frozen=True)
@@ -118,6 +136,45 @@ class SessionCatalog:
     def resolve_qualified(self, database: str, schema: str, table: str) -> TempTable | None:
         """Resolve an explicit (database, schema, table) against live session temp tables."""
         return self._store.resolve_qualified_temp(database, schema, table)
+
+    def text_lengths(self, target: ResolvedTable, *, cache: bool = True) -> dict[str, tuple[str, int]]:
+        """The target's text columns with a length, by lower case name as DuckDB matches them, with their names.
+
+        Without `cache`, eg: in a transaction, whose view may be older than another connection's change, the lengths
+        read aren't kept for later.
+        """
+        return {name.lower(): (name, size) for name, size in self._store.text_lengths(target, cache=cache).items()}
+
+    def stored_columns(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None
+    ) -> list[tuple[str, bool]] | None:
+        """A table's columns in order, each with whether it's declared as text, when the table a statement reads,
+        before or after binding, is a table, not a view or anything else."""
+        catalog, db = table.args.get("catalog"), table.args.get("db")
+        resolved: ResolvedTable | None
+        if (
+            isinstance(catalog, exp.Identifier)
+            and isinstance(db, exp.Identifier)
+            and catalog.name.lower() == TEMP_CATALOG
+            and db.name.lower() == TEMP_SCHEMA
+        ):
+            # bound to a temporary table's physical name
+            resolved = next(
+                (t for t in self._store.live_temp_tables().values() if t.physical_name.lower() == table.name.lower()),
+                None,
+            )
+        else:
+            resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
+        if isinstance(resolved, TempTable):
+            if resolved.kind != "TABLE":
+                return None
+        elif resolved is None or self._store.permanent_relation_kind(*resolved.logical_name) != "TABLE":
+            return None
+        return self._store.column_text_types(resolved)
+
+    def column_defaults(self, target: ResolvedTable) -> list[tuple[str, str | None]]:
+        """A resolved table's columns in order, exactly as stored, each with its DEFAULT as DuckDB SQL."""
+        return self._store.column_defaults(target)
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
@@ -261,9 +318,13 @@ class SessionCatalog:
         elif isinstance(expression, exp.Copy):
             resolved_target = self._prepare_copy(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Insert):
-            self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=False)
+            resolved_target = self._prepare_dml_target(
+                expression, current_database, current_schema, live, skip_ids, allow_alias=False
+            )
         elif isinstance(expression, (exp.Update, exp.Delete)):
-            self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=True)
+            resolved_target = self._prepare_dml_target(
+                expression, current_database, current_schema, live, skip_ids, allow_alias=True
+            )
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self._store.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
@@ -381,6 +442,18 @@ class SessionCatalog:
                 # DuckDB treats CREATE TABLE IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
                 return resolved
 
+        if kind == "TABLE":
+            # what the statement declares, eg: a cast, takes precedence over a source column's length
+            declared = {name for name, _ in text_lengths}
+            text_lengths = [
+                *(
+                    length
+                    for length in self._source_text_lengths(expression, current_database, current_schema, live)
+                    if length[0] not in declared
+                ),
+                *text_lengths,
+            ]
+
         # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths.
         like_source = (
             self._resolve_table(like_prop.this, current_database, current_schema, live)
@@ -400,6 +473,70 @@ class SessionCatalog:
         if text_lengths:
             effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
         return resolved
+
+    def _source_text_lengths(
+        self,
+        expression: exp.Create,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+    ) -> list[tuple[str, int]]:
+        """The lengths a CTAS's bare columns, or a CLONE's, keep from the one table they're selected from.
+
+        Only a single plain SELECT from one stored table, with nothing that could rename, add or hide a column, is
+        followed, and only a column read by its exact name. Anything else gives no length, so is unlimited.
+        """
+        query = expression.expression
+        if isinstance(query, exp.Subquery) and not any(v for k, v in query.args.items() if k != "this"):
+            query = query.this
+        if not (
+            isinstance(query, exp.Select)
+            and not expression.args.get("with_")
+            and not any(value for arg, value in query.args.items() if arg not in CTAS_SOURCE_SELECT_ARGS)
+            and isinstance(from_ := query.args.get("from_"), exp.From)
+            and isinstance(table := from_.this, exp.Table)
+            and isinstance(table.this, exp.Identifier)
+            and not any(value for arg, value in table.args.items() if arg not in CTAS_SOURCE_TABLE_ARGS)
+            and not (table.args.get("alias") and table.args["alias"].columns)
+        ):
+            return []
+        if isinstance(expression.this, exp.Schema) and expression.this.expressions:
+            # a column list renames or retypes the columns
+            return []
+        source = self._resolve_table(table, current_database, current_schema, live)
+        if isinstance(source, TempTable):
+            if source.kind != "TABLE":
+                return []
+        elif source is None or self._store.permanent_relation_kind(*source.logical_name) != "TABLE":
+            return []
+        lengths = dict(self._store.read_text_lengths(source))
+        if not lengths:
+            return []
+
+        names = {table.name, table.alias_or_name}
+        aliases = [item.alias for item in query.expressions if isinstance(item, exp.Alias)]
+        columns: list[tuple[str, int]] = []
+        for item in query.expressions:
+            if isinstance(item, exp.Star):
+                if any(item.args.values()):
+                    # EXCLUDE, ILIKE, REPLACE, RENAME or anything else changes which columns it gives, and how
+                    return []
+                columns += list(lengths.items())
+                continue
+            column = item.unalias()
+            if not (
+                isinstance(column, exp.Column)
+                and isinstance(column.this, exp.Identifier)
+                and not any(value for arg, value in column.args.items() if arg not in ("this", "table"))
+                and (not column.table or column.table in names)
+                and (size := lengths.get(column.name)) is not None
+            ):
+                continue
+            if not column.table and any(alias.upper() == column.name.upper() for alias in aliases):
+                # it might read another select item's alias
+                continue
+            columns.append((item.alias_or_name, size))
+        return columns
 
     def _prepare_create_view(self, expression: exp.Create, skip_ids: set[int]) -> None:
         _pop_create_comment(expression)
@@ -709,15 +846,16 @@ class SessionCatalog:
         skip_ids: set[int],
         *,
         allow_alias: bool,
-    ) -> None:
+    ) -> ResolvedTable | None:
         target = _extract_target_table(expression.this)
         if target is None:
-            return
+            return None
         skip_ids.add(id(target))
 
         resolved = self._resolve_table(target, current_database, current_schema, live)
         if resolved is not None:
             _rewrite_table_ref(target, resolved, expression, allow_alias=allow_alias)
+        return resolved
 
     def _rewrite_references(
         self,
@@ -914,17 +1052,21 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
 
 def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str, int]]:
     """Extract (column_name, character_maximum_length) pairs for VARCHAR/TEXT columns."""
+    # whether a query column's type is its select item's: a set operation's is all its queries' items' together
+    single_query = True
     if isinstance(expression, exp.Create):
         if isinstance(expression.this, exp.Schema):
             expressions = expression.this.expressions
         elif isinstance(expression.expression, Expr) and (select := expression.expression.find(exp.Select)):
             expressions = select.expressions
+            query = expression.expression
+            single_query = isinstance(query.unnest() if isinstance(query, exp.Subquery) else query, exp.Select)
         else:
             expressions = []
     else:
         expressions = expression.args.get("actions") or []
 
-    text_types = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
+    text_types = text_length.TEXT_TYPES
     text_lengths: list[tuple[str, int]] = []
     for e in expressions:
         if isinstance(e, exp.ColumnDef):
@@ -933,7 +1075,23 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
             dtype = e.args.get("dtype")
             dts = [dtype] if isinstance(dtype, exp.DataType) and dtype.this in text_types else []
         else:
-            dts = [dt for dt in e.find_all(exp.DataType) if dt.this in text_types]
+            # a CTAS column has the type it's cast to
+            col = e.unalias()
+            while isinstance(col, exp.Paren):
+                col = col.this
+            declared = col.to if isinstance(col, exp.Cast) else None
+            # only a cast of the whole item gives it a length, an inner one, eg: LENGTH('ab'::VARCHAR(2)), doesn't. A
+            # concatenation of cast text is text without a length.
+            if single_query and isinstance(declared, exp.DataType) and declared.this in text_types:
+                dts = [declared]
+            elif (
+                single_query
+                and isinstance(col, (exp.DPipe, exp.Concat))
+                and any(dt.this in text_types for dt in col.find_all(exp.DataType))
+            ):
+                dts = [exp.DataType.build("VARCHAR")]
+            else:
+                dts = []
 
         if not dts:
             continue
@@ -942,15 +1100,7 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
         if not col_name:
             continue
 
-        if (
-            len(dts) == 1
-            and (dt_size := dts[0].find(exp.DataTypeParam))
-            and isinstance(dt_size.this, exp.Literal)
-            and isinstance(dt_size.this.this, str)
-        ):
-            size = int(dt_size.this.this)
-        else:
-            size = 16777216
+        size = text_length.declared_length(dts[0]) or text_length.MAX_LENGTH
         text_lengths.append((col_name, size))
 
     return text_lengths

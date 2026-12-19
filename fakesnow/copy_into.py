@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime
-import os
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -15,6 +16,7 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
 import fakesnow.transforms.stage as stage
+import fakesnow.transforms.text_length as text_length
 from fakesnow import logger
 from fakesnow.expr import decode_ident, encode_ident
 from fakesnow.params import MutableParams, pop_qmark_param
@@ -37,7 +39,12 @@ def copy_into(
     catalog: SessionCatalog,
     target: ResolvedTable,
     params: MutableParams | None = None,
+    purged: list[str] | None = None,
 ) -> str:
+    """The SQL for COPY INTO's result, having loaded its files.
+
+    The internal files it should purge are added to `purged`, for the caller to remove once the load is committed.
+    """
     cparams = _params(
         expr, params, duck_conn=duck_conn, current_database=current_database, current_schema=current_schema
     )
@@ -85,7 +92,29 @@ def copy_into(
                 parquet_columns = {url: _get_parquet_column_names(url, duck_conn) for url in urls}
                 parquet_info = ParquetLoadInfo(parquet_columns, is_single_variant=True)
 
+    # a load runs in a transaction, so its view of the lengths isn't cached, and a transformation's values aren't a
+    # file's own text, so aren't checked
+    transformed = isinstance(expr.args["files"][0], exp.Subquery)
+    lengths = {} if transformed else catalog.text_lengths(target, cache=False)
+    columns = functools.cache(lambda: catalog.column_defaults(target))
+    if lengths and isinstance(cparams.file_format, ReadCSV):
+        # Snowflake counts a CSV field's own text, which DuckDB would read as, eg: a number, so read it as text
+        listed = expr.this.expressions if isinstance(expr.this, exp.Schema) else []
+        names = [column.name for column in listed] or [name for name, _ in columns()]
+        text_fields = tuple(i for i, name in enumerate(names) if name.lower() in lengths)
+        # the fields the INSERT reads by name, or those up to the last read as text
+        named_fields = len(listed) or max(text_fields, default=-1) + 1
+        file_format = dataclasses.replace(cparams.file_format, named_fields=named_fields, text_fields=text_fields)
+        cparams = dataclasses.replace(cparams, file_format=file_format)
+
     inserts = _inserts(expr, cparams, urls, parquet_info)
+    if lengths:
+        # a file's values fail with the error Snowflake gives a load
+        load: text_length.Load = "csv" if isinstance(cparams.file_format, ReadCSV) else "file"
+        for insert in inserts:
+            assert isinstance(insert, exp.Insert)
+            # a load's values are all the file's own text, see check_insert
+            text_length.check_insert(insert, None, lengths, columns, lambda _: None, load=load)
 
     histories: list[LoadHistoryRecord] = []
     load_time = datetime.datetime.now(datetime.UTC).isoformat()
@@ -108,9 +137,9 @@ def copy_into(
                 error_count = 0
                 first_error_message = None
                 path = stage.file_path(url)
-                if cparams.purge and stage.is_internal(path):
-                    # If the file is internal, we can remove it from the stage
-                    os.remove(path)
+                if cparams.purge and stage.is_internal(path) and purged is not None:
+                    # an internal file is removed from the stage, but only once all of them are loaded
+                    purged.append(path)
 
             history = LoadHistoryRecord(
                 schema_name=decode_ident(target.schema),
@@ -642,6 +671,11 @@ class ReadCSV(FileTypeHandler):
         default_factory=lambda: ["", "\\N"]  # combines Snowflake's defaults of EMPTY_FIELD_AS_NULL=TRUE + NULL_IF='\N'
     )
     compression: str | None = None  # when unspecified, DuckDB auto-detects based on file extension
+    # the number of fields named column0, column1, ..., for the INSERT to read them by, whatever names DuckDB would
+    # give them, eg: column00 in a file of more than ten
+    named_fields: int = 0
+    # the positions of the fields read as their own text, eg: for a VARCHAR(n) column, whose length Snowflake checks
+    text_fields: tuple[int, ...] = ()
 
     def read_expression(self, url: str) -> Expr:
         # don't parse header and use as column names, keep them as column0, column1, etc
@@ -663,6 +697,18 @@ class ReadCSV(FileTypeHandler):
 
         if self.compression:
             args.append(self.make_eq("compression", self.compression))
+
+        if self.named_fields:
+            args.append(self.make_eq("names", [f"column{i}" for i in range(self.named_fields)]))
+
+        if self.text_fields:
+            types = exp.Struct(
+                expressions=[
+                    exp.PropertyEQ(this=exp.to_identifier(f"column{i}"), expression=exp.Literal.string("VARCHAR"))
+                    for i in self.text_fields
+                ]
+            )
+            args.append(exp.EQ(this=exp.Literal(this="types", is_string=False), expression=types))
 
         return exp.func("read_csv", self.file_literal(url), *args)
 

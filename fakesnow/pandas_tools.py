@@ -135,6 +135,12 @@ def _insert_df(
     # we first convert the dicts to json strings. A pity we can't do something inside duckdb and avoid the dataframe
     # copy and transform in python.
 
+    # only a column of strings, whatever its dtype, eg: a categorical, is checked against a VARCHAR(n) length: any other
+    # value is written as text Snowflake may format differently, eg: a float or a dict as JSON
+    strings = frozenset(
+        i for i, (_, values) in enumerate(df.items()) if all(isinstance(value, str) for value in values.dropna())
+    )
+
     df = df.copy()
 
     # Snowflake loads staged half floats as their two-byte IEEE-754 representation.
@@ -153,7 +159,10 @@ def _insert_df(
     df_view = f"_FS_DF_{uuid.uuid4().hex.upper()}"
     conn._duck_conn.register(df_view, df)  # noqa: SLF001
     try:
-        cur = conn.cursor().execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
+        cur = conn.cursor()
+        # the connector loads the dataframe with COPY INTO, which fails on a string longer than its column
+        cur._loaded_strings = strings  # noqa: SLF001
+        cur.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
         row = cur.fetchone()
         assert row is not None
         return row[0]

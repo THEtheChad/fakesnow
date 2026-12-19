@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from decimal import Decimal
 from typing import cast
 
+import duckdb
 import pandas as pd
 import pytest
 import snowflake.connector
@@ -22,6 +23,20 @@ def qcur(_fakesnow: None) -> Iterator[snowflake.connector.cursor.SnowflakeCursor
         conn.cursor() as cur,
     ):
         yield cur
+
+
+@pytest.mark.xfail(
+    raises=duckdb.InvalidInputException,
+    reason="parse_json of malformed JSON raises duckdb's Malformed JSON error, not Snowflake's",
+    strict=True,
+)
+def test_unrelated_invalid_input_error(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # duckdb raises InvalidInputException for this too, it mustn't be reported as a text length error
+    with pytest.raises(
+        snowflake.connector.errors.ProgrammingError, match='Error parsing JSON: unknown keyword "is"'
+    ) as excinfo:
+        cur.execute("select parse_json('is too long and would be truncated')")
+    assert excinfo.value.errno == 100069
 
 
 def test_binding_pyformat(conn: snowflake.connector.SnowflakeConnection):
